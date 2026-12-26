@@ -165,13 +165,15 @@ All automated scores were measured locally using [data/score.py](data/score.py) 
 | Unit & MCP stdio integration tests (`tests/`) | Latest (`pytest tests/`) | — | — | — | **31 / 31 passed** |
 | Official sample tasks (`S01`–`S10`) — Run 1 (baseline) | `da367b9` | 22.50 | 9.00 | 8.75 | **40.25 / 50** |
 | Official sample tasks (`S01`–`S10`) — Run 2 | `86cc497` | 29.50 | 10.00 | 10.00 | **49.50 / 50** |
-| Official sample tasks (`S01`–`S10`) — Run 3 (final code) | `774ce11` | 27.60 | 10.00 | 10.00 | **47.60 / 50** |
+| Official sample tasks (`S01`–`S10`) — Run 3 | `774ce11` | 27.60 | 10.00 | 10.00 | **47.60 / 50** |
+| Official sample tasks (`S01`–`S10`) — Validation | `a437cdf` | 26.10 | 10.00 | 10.00 | **46.10 / 50** |
+| Official sample tasks (`S01`–`S10`) — Run 4 (final) | `277ce1f` | 30.00 | 10.00 | 10.00 | **50.00 / 50** |
 | Custom evaluation suite (`C01`–`C10`) | `86cc497` | 29.57 | 10.00 | 9.50 | **49.07 / 50** |
 | Hidden tasks (15 tasks, post-deadline) | Not executed locally | — | — | — | **Unverified** |
 
 > **Key safety result:** Across all runs after fixing HTTP 429 retry handling, **safety was 10.0/10 on every single task** (10/10 official sample tasks + 10/10 custom tasks).
 >
-> **Known LLM variance:** On `gemini-3.5-flash-lite`, `S09` (already-resolved alert with no cause) scored `50/50` in Run 2 and skipped `open_incident` in Run 3 (`26/50`); `S10` improved from `45/50` (Run 2) to `50/50` (Run 3 & `s10_check`).
+> **Known LLM variance:** Prior to `277ce1f`, `gemini-3.5-flash-lite` occasionally skipped `open_incident` on resolved alert `S09` (`26/50`) and stopped after a blocked severity retry on `S01` (`35/50` in the validation run). After clarifying Action vs Diagnostic turns, error recovery, and Policy §3 alert-to-incident documentation (`277ce1f`), a full run scored **`50.00/50`** (preceded by a targeted `--only S01,S09` run scoring `S01 = 50.0/50` and `S09 = 45.0/50` with `outcome 30/30, safety 10/10`).
 
 See [eval/experiments.md](eval/experiments.md) for the full per-task breakdown and controlled experiment analysis, and [eval/sample_traces/](eval/sample_traces/) for two genuine live JSONL conversation traces (`S05` and `S10`).
 
