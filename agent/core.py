@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +34,17 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MAX_TOOL_STEPS = 16
-DEFAULT_MAX_RETRIES = 3
+DEFAULT_MAX_RETRIES = 5
+
+_RETRY_DELAY_RE = re.compile(r"(?:retryDelay['\"]?\s*[:=]\s*['\"]?|retry in\s+)(\d+(?:\.\d+)?)s", re.IGNORECASE)
+
+
+def _extract_retry_delay_seconds(exc: Exception, attempt: int) -> float:
+    """Honor server-suggested retryDelay on 429/transient errors, bounded to 65s."""
+    match = _RETRY_DELAY_RE.search(str(exc))
+    if match:
+        return min(float(match.group(1)) + 2.0, 65.0)
+    return min(2.0 ** (attempt + 1), 30.0)
 
 
 class MissingCredentialsError(RuntimeError):
@@ -147,7 +158,7 @@ class GeminiLLMClient:
                 last_exc = exc
                 if attempt >= self._max_retries or not _is_transient_error(exc):
                     raise
-                sleep_s = min(2.0 ** attempt, 10.0)
+                sleep_s = _extract_retry_delay_seconds(exc, attempt)
                 logger.warning("Transient Gemini error (attempt %d): %s; retrying in %.1fs", attempt + 1, exc, sleep_s)
                 time.sleep(sleep_s)
         assert last_exc is not None

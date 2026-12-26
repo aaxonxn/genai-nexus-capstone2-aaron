@@ -28,6 +28,7 @@ from agent.core import (  # noqa: E402
     MissingCredentialsError,
     ModelFunctionCall,
     ModelTurn,
+    _extract_retry_delay_seconds,
     reset_session,
     respond,
 )
@@ -85,6 +86,13 @@ def test_missing_api_key_raises_clear_error(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(MissingCredentialsError, match="GEMINI_API_KEY"):
         GeminiLLMClient(api_key=None)
+
+
+def test_extract_retry_delay_seconds():
+    assert _extract_retry_delay_seconds(RuntimeError("Please retry in 48.0s"), 0) == 50.0
+    assert _extract_retry_delay_seconds(RuntimeError("retryDelay': '1s'"), 0) == 3.0
+    assert _extract_retry_delay_seconds(RuntimeError("retry in 120s"), 0) == 65.0
+    assert _extract_retry_delay_seconds(RuntimeError("transient 503"), 1) == 4.0
 
 
 def test_multi_turn_agent_loop_real_mcp_and_tracing(tmp_path: Path):
