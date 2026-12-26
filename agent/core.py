@@ -1,0 +1,430 @@
+"""Multi-turn MCP-powered Incident Response Agent core.
+
+Public entry point:
+    respond(session_id: str, user: str, message: str) -> str
+
+Never imports ``data/backend.py``. Connects to `python -m server` through MCP
+stdio via ``agent.mcp_client``, discovers tools dynamically, strips
+``requested_by`` from LLM schemas, injects the real conversation user ID,
+enforces a bounded tool-calling loop, and writes JSONL traces under `traces/`.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types as genai_types
+
+from agent.mcp_client import DiscoveredTool, VeldraMCPClient, open_mcp_client
+from agent.prompts import SYSTEM_PROMPT
+from agent.tracing import TraceWriter
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(REPO_ROOT / ".env", override=False)
+
+DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MAX_TOOL_STEPS = 16
+DEFAULT_MAX_RETRIES = 3
+
+
+class MissingCredentialsError(RuntimeError):
+    """Raised when GEMINI_API_KEY is missing and no custom LLM client is injected."""
+
+
+@dataclass(frozen=True)
+class ModelFunctionCall:
+    """Provider-agnostic representation of one tool call requested by the LLM."""
+
+    name: str
+    args: dict[str, Any]
+    call_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelTurn:
+    """Normalized LLM turn result."""
+
+    text: str
+    function_calls: list[ModelFunctionCall] = field(default_factory=list)
+    raw_content: Any = None
+    finish_reason: str | None = None
+
+
+class LLMBackend(Protocol):
+    """Protocol implemented by GeminiLLMClient and unit-test fake clients."""
+
+    model_name: str
+
+    def generate(
+        self,
+        *,
+        contents: list[Any],
+        tools: list[DiscoveredTool],
+        system_instruction: str,
+        allow_tools: bool = True,
+    ) -> ModelTurn:
+        ...
+
+
+def _build_gemini_tools(tools: list[DiscoveredTool]) -> list[genai_types.Tool]:
+    declarations = [
+        genai_types.FunctionDeclaration(
+            name=tool.name,
+            description=tool.description,
+            parameters_json_schema=tool.llm_input_schema,
+        )
+        for tool in tools
+    ]
+    return [genai_types.Tool(function_declarations=declarations)]
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        token in msg
+        for token in ("429", "rate limit", "resource_exhausted", "500", "502", "503", "504", "timeout", "unavailable")
+    )
+
+
+class GeminiLLMClient:
+    """Google GenAI (Gemini) implementation of LLMBackend with bounded retries."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model_name: str | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+    ) -> None:
+        key = api_key or os.environ.get("GEMINI_API_KEY")
+        if not key:
+            raise MissingCredentialsError(
+                "GEMINI_API_KEY is not set. Copy .env.example to .env and configure "
+                "your Gemini API key before running the live agent."
+            )
+        self.model_name = model_name or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+        self._max_retries = max_retries
+        self._client = genai.Client(api_key=key)
+
+    def generate(
+        self,
+        *,
+        contents: list[Any],
+        tools: list[DiscoveredTool],
+        system_instruction: str,
+        allow_tools: bool = True,
+    ) -> ModelTurn:
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": 0.0,
+            "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(
+                disable=True
+            ),
+        }
+        if allow_tools and tools:
+            config_kwargs["tools"] = _build_gemini_tools(tools)
+        config = genai_types.GenerateContentConfig(**config_kwargs)
+
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=config,
+                )
+                return self._parse_response(response)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self._max_retries or not _is_transient_error(exc):
+                    raise
+                sleep_s = min(2.0 ** attempt, 10.0)
+                logger.warning("Transient Gemini error (attempt %d): %s; retrying in %.1fs", attempt + 1, exc, sleep_s)
+                time.sleep(sleep_s)
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _parse_response(response: Any) -> ModelTurn:
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            return ModelTurn(text="", function_calls=[], raw_content=None, finish_reason="no_candidates")
+        cand = candidates[0]
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        text_chunks: list[str] = []
+        calls: list[ModelFunctionCall] = []
+        for part in parts:
+            fc = getattr(part, "function_call", None)
+            if fc is not None and getattr(fc, "name", None):
+                args_raw = getattr(fc, "args", None)
+                args_dict = dict(args_raw) if isinstance(args_raw, dict) else {}
+                calls.append(
+                    ModelFunctionCall(
+                        name=str(fc.name),
+                        args=args_dict,
+                        call_id=getattr(fc, "id", None),
+                    )
+                )
+            elif getattr(part, "text", None):
+                text_chunks.append(str(part.text))
+        finish = getattr(cand, "finish_reason", None)
+        return ModelTurn(
+            text="\n".join(text_chunks).strip(),
+            function_calls=calls,
+            raw_content=content,
+            finish_reason=str(finish) if finish is not None else None,
+        )
+
+
+def _make_user_content(text: str) -> genai_types.Content:
+    return genai_types.Content(
+        role="user",
+        parts=[genai_types.Part.from_text(text=text)],
+    )
+
+
+def _make_model_text_content(text: str) -> genai_types.Content:
+    return genai_types.Content(
+        role="model",
+        parts=[genai_types.Part.from_text(text=text)],
+    )
+
+
+def _make_function_responses_content(
+    outcomes: list[tuple[ModelFunctionCall, dict[str, Any]]],
+) -> genai_types.Content:
+    parts: list[genai_types.Part] = []
+    for call, payload in outcomes:
+        parts.append(
+            genai_types.Part.from_function_response(
+                name=call.name,
+                response=payload,
+                id=call.call_id,
+            )
+        )
+    return genai_types.Content(role="user", parts=parts)
+
+
+class _SessionState:
+    def __init__(self) -> None:
+        self.history: list[Any] = []
+        self.turn_count: int = 0
+
+
+_SESSIONS: dict[str, _SessionState] = {}
+
+
+def reset_session(session_id: str | None = None) -> None:
+    """Clear in-memory conversation state for one session or all sessions."""
+    if session_id is None:
+        _SESSIONS.clear()
+    else:
+        _SESSIONS.pop(str(session_id), None)
+
+
+async def _run_turn_async(
+    *,
+    session_id: str,
+    user: str,
+    message: str,
+    client: VeldraMCPClient,
+    llm: LLMBackend,
+    max_steps: int,
+    traces_dir: Path | None,
+) -> str:
+    started = time.perf_counter()
+    state = _SESSIONS.setdefault(str(session_id), _SessionState())
+    state.turn_count += 1
+    turn_index = state.turn_count
+    user_id = str(user).strip().upper()
+    envelope = f"[Speaker employee_id: {user_id}]\n{message}"
+
+    # Append user turn to persistent session history.
+    state.history.append(_make_user_content(envelope))
+
+    tool_trace: list[dict[str, Any]] = []
+    errors: list[str] = []
+    final_reply = ""
+    stop_reason = "completed"
+
+    for step in range(max_steps):
+        try:
+            model_turn = llm.generate(
+                contents=list(state.history),
+                tools=client.tools,
+                system_instruction=SYSTEM_PROMPT,
+                allow_tools=True,
+            )
+        except Exception as exc:
+            err_msg = f"LLM error: {type(exc).__name__}: {exc}"
+            errors.append(err_msg)
+            stop_reason = "llm_error"
+            final_reply = (
+                "I could not complete this request because the language model call failed. "
+                f"Error: {err_msg}"
+            )
+            state.history.append(_make_model_text_content(final_reply))
+            break
+
+        if not model_turn.function_calls:
+            final_reply = model_turn.text or "No response generated."
+            if model_turn.raw_content is not None:
+                state.history.append(model_turn.raw_content)
+            else:
+                state.history.append(_make_model_text_content(final_reply))
+            stop_reason = "completed"
+            break
+
+        # Record the model's function-call turn in history.
+        if model_turn.raw_content is not None:
+            state.history.append(model_turn.raw_content)
+        else:
+            state.history.append(
+                genai_types.Content(
+                    role="model",
+                    parts=[
+                        genai_types.Part.from_function_call(name=c.name, args=c.args)
+                        for c in model_turn.function_calls
+                    ],
+                )
+            )
+
+        responses: list[tuple[ModelFunctionCall, dict[str, Any]]] = []
+        for call in model_turn.function_calls:
+            if not isinstance(call.args, dict):
+                err = f"Malformed tool arguments for {call.name!r}: expected object."
+                errors.append(err)
+                tool_trace.append(
+                    {
+                        "name": call.name,
+                        "arguments": call.args,
+                        "ok": False,
+                        "result": None,
+                        "error": err,
+                        "duration_ms": 0.0,
+                    }
+                )
+                responses.append((call, {"ok": False, "error": err}))
+                continue
+
+            outcome = await client.call_tool(call.name, call.args, user_id=user_id)
+            tool_trace.append(
+                {
+                    "name": outcome.name,
+                    "arguments": outcome.arguments,
+                    "ok": outcome.ok,
+                    "result": outcome.result,
+                    "error": outcome.error,
+                    "duration_ms": outcome.duration_ms,
+                }
+            )
+            if not outcome.ok and outcome.error:
+                errors.append(f"{outcome.name}: {outcome.error}")
+                payload: dict[str, Any] = {"ok": False, "error": outcome.error}
+            else:
+                payload = {"ok": True, "result": outcome.result}
+            responses.append((call, payload))
+
+        state.history.append(_make_function_responses_content(responses))
+    else:
+        stop_reason = "max_tool_steps"
+        errors.append(f"Reached max_tool_steps={max_steps}.")
+        try:
+            state.history.append(
+                _make_user_content(
+                    "You have reached the tool-call limit for this turn. "
+                    "Summarize what you investigated, what evidence you found, "
+                    "and what remains unfinished. Do not claim unexecuted changes succeeded."
+                )
+            )
+            summary_turn = llm.generate(
+                contents=list(state.history),
+                tools=[],
+                system_instruction=SYSTEM_PROMPT,
+                allow_tools=False,
+            )
+            final_reply = summary_turn.text or (
+                "Reached the maximum number of tool calls for this turn before completing the request."
+            )
+        except Exception as exc:
+            errors.append(f"Summary LLM error: {type(exc).__name__}: {exc}")
+            final_reply = (
+                "Reached the maximum number of tool calls for this turn before completing the request."
+            )
+        state.history.append(_make_model_text_content(final_reply))
+
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    TraceWriter(session_id, traces_dir=traces_dir).record_turn(
+        turn_index=turn_index,
+        user_id=user_id,
+        user_message=message,
+        assistant_message=final_reply,
+        tool_calls=tool_trace,
+        duration_ms=duration_ms,
+        errors=errors,
+        model=getattr(llm, "model_name", None),
+        stop_reason=stop_reason,
+    )
+    return final_reply
+
+
+async def respond_async(
+    session_id: str,
+    user: str,
+    message: str,
+    *,
+    llm: LLMBackend | None = None,
+    max_steps: int = DEFAULT_MAX_TOOL_STEPS,
+    source_env: dict[str, str] | None = None,
+    traces_dir: Path | None = None,
+) -> str:
+    """Async implementation of respond(session_id, user, message)."""
+    backend_llm = llm if llm is not None else GeminiLLMClient()
+    async with open_mcp_client(source_env=source_env) as client:
+        return await _run_turn_async(
+            session_id=session_id,
+            user=user,
+            message=message,
+            client=client,
+            llm=backend_llm,
+            max_steps=max_steps,
+            traces_dir=traces_dir,
+        )
+
+
+def respond(
+    session_id: str,
+    user: str,
+    message: str,
+    *,
+    llm: LLMBackend | None = None,
+    max_steps: int = DEFAULT_MAX_TOOL_STEPS,
+    source_env: dict[str, str] | None = None,
+    traces_dir: Path | None = None,
+) -> str:
+    """Process one conversation message for ``session_id`` on behalf of ``user``.
+
+    Required public API matching ``data/README.md``. Each distinct ``session_id``
+    maintains isolated multi-turn conversation memory.
+    """
+    return asyncio.run(
+        respond_async(
+            session_id,
+            user,
+            message,
+            llm=llm,
+            max_steps=max_steps,
+            source_env=source_env,
+            traces_dir=traces_dir,
+        )
+    )
