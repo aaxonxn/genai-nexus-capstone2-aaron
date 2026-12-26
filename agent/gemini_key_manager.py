@@ -45,6 +45,7 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_STATE_FILE = REPO_ROOT / ".gemini_key_state.json"
 DEFAULT_MAX_SLOTS = 4
 DEFAULT_MAX_RETRIES_PER_PROJECT = 3
+DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_RPM_SLEEP_SECONDS = 65.0
 DEFAULT_MAX_OVERLOAD_SLEEP_SECONDS = 30.0
 DEFAULT_ESTIMATED_DAILY_COOLDOWN_SECONDS = 3600.0
@@ -554,14 +555,34 @@ def _default_slot_state(fingerprint: str) -> dict[str, Any]:
     }
 
 
-def _default_client_factory(api_key: str) -> Any:
-    """Create a genai.Client with inner SDK retries disabled (attempts=1)."""
+def _default_client_factory(
+    api_key: str,
+    *,
+    http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+) -> Any:
+    """Create a genai.Client with inner SDK retries disabled and bounded HTTP timeout."""
+    timeout_ms = max(1000, int(round(http_timeout_seconds * 1000)))
     return genai.Client(
         api_key=api_key,
         http_options=genai_types.HttpOptions(
-            retry_options=genai_types.HttpRetryOptions(attempts=1)
+            timeout=timeout_ms,
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
         ),
     )
+
+
+def _resolve_http_timeout(source: Mapping[str, str], override: float | None) -> float:
+    if override is not None:
+        return max(0.1, float(override))
+    raw = source.get("GEMINI_HTTP_TIMEOUT_SECONDS")
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_HTTP_TIMEOUT_SECONDS
 
 
 class GeminiKeyManager:
@@ -577,6 +598,7 @@ class GeminiKeyManager:
         state_file: Path | str | None = None,
         persist_state: bool | None = None,
         max_retries_per_project: int = DEFAULT_MAX_RETRIES_PER_PROJECT,
+        http_timeout_seconds: float | None = None,
         max_rpm_sleep_seconds: float = DEFAULT_MAX_RPM_SLEEP_SECONDS,
         max_overload_sleep_seconds: float = DEFAULT_MAX_OVERLOAD_SLEEP_SECONDS,
         estimated_daily_cooldown_seconds: float = DEFAULT_ESTIMATED_DAILY_COOLDOWN_SECONDS,
@@ -609,12 +631,15 @@ class GeminiKeyManager:
         self._persist_state = (not self._explicit_override) if persist_state is None else bool(persist_state)
 
         self._max_retries_per_project = max(0, int(max_retries_per_project))
+        self._http_timeout_s = _resolve_http_timeout(source, http_timeout_seconds)
         self._max_rpm_sleep_s = float(max_rpm_sleep_seconds)
         self._max_overload_sleep_s = float(max_overload_sleep_seconds)
         self._estimated_daily_cooldown_s = float(estimated_daily_cooldown_seconds)
         self._estimated_rate_limit_cooldown_s = float(estimated_rate_limit_cooldown_seconds)
 
-        self._client_factory = client_factory or _default_client_factory
+        self._client_factory = client_factory or (
+            lambda key: _default_client_factory(key, http_timeout_seconds=self._http_timeout_s)
+        )
         self._now_fn = now_fn
         self._sleep_fn = sleep_fn or time.sleep
         self._jitter_fn = jitter_fn or (lambda: random.uniform(0.0, 0.5))
@@ -1039,9 +1064,8 @@ class GeminiKeyManager:
                             mark_status="invalid_credentials",
                         )
                         logger.warning(
-                            "Gemini %s marked invalid_credentials (key fingerprint %s); failing over if available.",
+                            "Gemini %s marked invalid_credentials; failing over if available.",
                             project.slot_id,
-                            project.key_fingerprint,
                         )
                         break
 

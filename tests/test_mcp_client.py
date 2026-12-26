@@ -34,6 +34,14 @@ def test_build_mcp_server_env_forwards_veldra_and_blocks_gemini_key():
             "VELDRA_AUDIT_LOG": "/tmp/audit.jsonl",
             "VELDRA_NOW": "2026-12-18T02:16:00Z",
             "GEMINI_API_KEY": "super-secret-key",
+            "GEMINI_API_KEY_1": "secret-1",
+            "GEMINI_API_KEY_2": "secret-2",
+            "GEMINI_API_KEY_3": "secret-3",
+            "GEMINI_API_KEY_4": "secret-4",
+            "GEMINI_MODEL": "gemini-3.5-flash-lite",
+            "GEMINI_KEY_ROTATION_ENABLED": "true",
+            "GEMINI_KEY_STATE_FILE": ".gemini_key_state.json",
+            "GEMINI_HTTP_TIMEOUT_SECONDS": "60",
             "UNRELATED_SECRET": "nope",
         }
     )
@@ -41,8 +49,40 @@ def test_build_mcp_server_env_forwards_veldra_and_blocks_gemini_key():
     assert env["VELDRA_AUDIT_LOG"] == "/tmp/audit.jsonl"
     assert env["VELDRA_NOW"] == "2026-12-18T02:16:00Z"
     assert env["PYTHONIOENCODING"] == "utf-8"
-    assert "GEMINI_API_KEY" not in env
+    assert not any(k.upper().startswith("GEMINI_") for k in env)
     assert "UNRELATED_SECRET" not in env
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_timeout_returns_error_without_retrying_mutation():
+    import asyncio
+    from agent.mcp_client import DiscoveredTool, VeldraMCPClient
+
+    call_count = 0
+
+    class HangingSession:
+        async def call_tool(self, name: str, args: dict):
+            nonlocal call_count
+            call_count += 1
+            await asyncio.sleep(5.0)
+
+    client = VeldraMCPClient(HangingSession(), tool_timeout_seconds=0.05)  # type: ignore[arg-type]
+    client._tools["restart_service"] = DiscoveredTool(
+        name="restart_service",
+        description="Restart",
+        llm_input_schema={"type": "object", "properties": {}},
+        inject_requested_by=True,
+    )
+    outcome = await client.call_tool(
+        "restart_service",
+        {"service": "payments", "environment": "production"},
+        user_id="E1057",
+    )
+    assert outcome.ok is False
+    assert "timed out" in (outcome.error or "").lower()
+    assert "inspect live state" in (outcome.error or "").lower()
+    # Critical: mutating tool must NEVER be retried automatically after timeout.
+    assert call_count == 1
 
 
 def test_strip_requested_by_does_not_mutate_input():

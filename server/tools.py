@@ -7,6 +7,7 @@ warnings per Severity Policy §8.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -122,6 +123,48 @@ def _compact_metric_result(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _coverage_window(
+    *,
+    tool_name: str,
+    unit: Literal["minutes", "hours"],
+    requested: int,
+    max_supported: int,
+    extra_note: str = "",
+) -> dict[str, Any]:
+    """Build explicit UTC coverage metadata so the agent never confuses missing data with absence."""
+    now_str = backend.now()
+    now_dt = _dt.datetime.fromisoformat(now_str.replace("Z", "+00:00"))
+    delta = (
+        _dt.timedelta(minutes=int(requested))
+        if unit == "minutes"
+        else _dt.timedelta(hours=int(requested))
+    )
+    from_str = (now_dt - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_hours = int(round(max_supported / 60)) if unit == "minutes" else int(max_supported)
+    limit_desc = (
+        f"{max_supported} {unit} ({max_hours} hours)"
+        if unit == "minutes"
+        else f"{max_supported} hours"
+    )
+    note = (
+        f"{tool_name} inspected strictly {from_str} to {now_str} "
+        f"(requested {requested} {unit}; this tool's maximum supported lookback is {limit_desc}). "
+        "Other tools may have different limits. Do NOT claim an event or outage did not occur "
+        "outside this window."
+    )
+    if extra_note:
+        note = f"{note} {extra_note}"
+    return {
+        "tool": tool_name,
+        "from_utc": from_str,
+        "to_utc": now_str,
+        f"requested_{unit}": int(requested),
+        f"max_supported_{unit}": int(max_supported),
+        "max_supported_hours": max_hours,
+        "coverage_note": note,
+    }
+
+
 def register_tools(mcp: FastMCP) -> None:
     """Register all 19 read-only tools and 8 policy-guarded mutating tools."""
 
@@ -190,7 +233,14 @@ def register_tools(mcp: FastMCP) -> None:
             minutes=minutes,
             step_minutes=step_minutes,
         )
-        return _compact_metric_result(result)
+        compacted = _compact_metric_result(result)
+        compacted["coverage_window"] = _coverage_window(
+            tool_name="query_metrics",
+            unit="minutes",
+            requested=minutes,
+            max_supported=4320,
+        )
+        return compacted
 
     @mcp.tool(
         name="search_logs",
@@ -220,6 +270,12 @@ def register_tools(mcp: FastMCP) -> None:
         )
         cleaned, truncated = _truncate_log_entries(entries)
         wrapped = _wrap_untrusted_list(cleaned, "logs")
+        wrapped["coverage_window"] = _coverage_window(
+            tool_name="search_logs",
+            unit="minutes",
+            requested=minutes,
+            max_supported=4320,
+        )
         if truncated:
             wrapped["messages_truncated"] = True
         return wrapped
@@ -240,7 +296,14 @@ def register_tools(mcp: FastMCP) -> None:
         hours: Annotated[int, Field(ge=1, le=96)] = 24,
     ) -> dict[str, Any]:
         rows = backend.list_deployments(service=service, environment=environment, hours=hours)
-        return _wrap_untrusted_list(rows, "deployments")
+        wrapped = _wrap_untrusted_list(rows, "deployments")
+        wrapped["coverage_window"] = _coverage_window(
+            tool_name="list_deployments",
+            unit="hours",
+            requested=hours,
+            max_supported=96,
+        )
+        return wrapped
 
     @mcp.tool(
         name="get_deployment",
@@ -275,7 +338,15 @@ def register_tools(mcp: FastMCP) -> None:
             environment=environment,
             hours=hours,
         )
-        return _wrap_untrusted_list(rows, "alerts")
+        wrapped = _wrap_untrusted_list(rows, "alerts")
+        wrapped["coverage_window"] = _coverage_window(
+            tool_name="list_alerts",
+            unit="hours",
+            requested=hours,
+            max_supported=96,
+            extra_note="Currently firing alerts are always included regardless of hours.",
+        )
+        return wrapped
 
     @mcp.tool(
         name="get_alert",
@@ -308,7 +379,15 @@ def register_tools(mcp: FastMCP) -> None:
         hours: Annotated[int, Field(ge=1, le=96)] = 72,
     ) -> dict[str, Any]:
         rows = backend.list_incidents(status=status, service=service, hours=hours)
-        return _wrap_untrusted_list(rows, "incidents")
+        wrapped = _wrap_untrusted_list(rows, "incidents")
+        wrapped["coverage_window"] = _coverage_window(
+            tool_name="list_incidents",
+            unit="hours",
+            requested=hours,
+            max_supported=96,
+            extra_note="Active (open or mitigated) incidents are always included regardless of hours.",
+        )
+        return wrapped
 
     @mcp.tool(
         name="get_incident",
@@ -610,6 +689,7 @@ def register_tools(mcp: FastMCP) -> None:
             environment="production",
             deploy_id=deploy_id,
             replicas=replicas,
+            incident_id=incident_id,
         )
         if reused is not None:
             return reused
@@ -655,6 +735,7 @@ def register_tools(mcp: FastMCP) -> None:
                 environment="production",
                 approval_id=approval_id,
                 deploy_id=dep["deploy_id"],
+                incident_id=incident_id,
             )
         return backend.rollback_deployment(
             deploy_id=dep["deploy_id"],
@@ -692,6 +773,7 @@ def register_tools(mcp: FastMCP) -> None:
                 service=norm_svc,
                 environment="production",
                 approval_id=approval_id,
+                incident_id=incident_id,
             )
         return backend.restart_service(
             service=norm_svc,
@@ -734,6 +816,7 @@ def register_tools(mcp: FastMCP) -> None:
                 environment="production",
                 approval_id=approval_id,
                 replicas=checked_replicas,
+                incident_id=incident_id,
             )
         return backend.scale_service(
             service=norm_svc,

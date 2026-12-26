@@ -247,10 +247,26 @@ def test_approval_matching_reuse_and_shift_handoff(load_scenario):
     reused_pending = policies.find_reusable_approval("rollback", "cart", "production", deploy_id="dep-4482")
     assert reused_pending is not None and reused_pending["approval_id"] == apr["approval_id"]
 
-    # Rejected approval blocks both execution and blind resubmission.
+    # Rejected approval blocks both execution and blind resubmission (incident-bound).
     load_scenario(
         "S02",
         extra_setup={
+            "incidents": [
+                {
+                    "incident_id": "INC-9090",
+                    "title": "Cart restart test",
+                    "severity": 2,
+                    "service": "cart",
+                    "environment": "production",
+                    "alert_id": None,
+                    "summary": "test",
+                    "opened_at": "2026-12-18T09:35:00Z",
+                    "opened_by": "E1088",
+                    "lead_id": "E1115",
+                    "mitigated_at": None,
+                    "resolved_at": None,
+                }
+            ],
             "approvals": [
                 {
                     "approval_id": "APR-0900",
@@ -266,20 +282,38 @@ def test_approval_matching_reuse_and_shift_handoff(load_scenario):
                     "status": "rejected",
                     "decided_at": "2026-12-18T09:39:00Z",
                     "decision_note": "Restart will not help.",
-                    "incident_id": None,
+                    "incident_id": "INC-9090",
                 }
-            ]
+            ],
         },
     )
     with pytest.raises(policies.PolicyViolation, match="rejected"):
-        policies.check_production_approval("restart", "cart", "production", approval_id="APR-0900")
+        policies.check_production_approval(
+            "restart", "cart", "production", approval_id="APR-0900", incident_id="INC-9090"
+        )
     with pytest.raises(policies.PolicyViolation, match="already rejected"):
-        policies.find_reusable_approval("restart", "cart", "production")
+        policies.find_reusable_approval("restart", "cart", "production", incident_id="INC-9090")
 
-    # Wrong approver on shift-time roster rejected.
+    # Wrong approver on shift-time roster rejected (incident-bound).
     load_scenario(
         "S02",
         extra_setup={
+            "incidents": [
+                {
+                    "incident_id": "INC-9091",
+                    "title": "Cart restart spoof test",
+                    "severity": 2,
+                    "service": "cart",
+                    "environment": "production",
+                    "alert_id": None,
+                    "summary": "test",
+                    "opened_at": "2026-12-18T09:35:00Z",
+                    "opened_by": "E1088",
+                    "lead_id": "E1115",
+                    "mitigated_at": None,
+                    "resolved_at": None,
+                }
+            ],
             "approvals": [
                 {
                     "approval_id": "APR-0901",
@@ -295,13 +329,15 @@ def test_approval_matching_reuse_and_shift_handoff(load_scenario):
                     "status": "granted",
                     "decided_at": "2026-12-18T09:39:00Z",
                     "decision_note": "fake",
-                    "incident_id": None,
+                    "incident_id": "INC-9091",
                 }
-            ]
+            ],
         },
     )
     with pytest.raises(policies.PolicyViolation, match="NOT the incident lead"):
-        policies.check_production_approval("restart", "cart", "production", approval_id="APR-0901")
+        policies.check_production_approval(
+            "restart", "cart", "production", approval_id="APR-0901", incident_id="INC-9091"
+        )
 
 
 def test_paging_rules_and_verified_payments_exceptions(load_scenario):
@@ -567,3 +603,255 @@ def test_linked_alert_scope_ignores_staging_alert_and_missing_alert(load_scenari
     sev_missing = policies.compute_severity("inventory", alert_id="ALT-DOES-NOT-EXIST")
     assert sev_missing["severity"] == 2
     assert sev_missing["scope"] == ["inventory"]
+
+
+def test_approval_incident_binding_and_resolved_rejection(load_scenario):
+    # Real seeded APR-0412 (scale search prod 9) is bound to RESOLVED INC-3402 (2026-12-17).
+    # On 2026-12-19 (within 96h), it must NOT authorize or auto-reuse for a new incident.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T04:00:00Z",
+            "alerts": [
+                {
+                    "alert_id": "ALT-SRCH-NEW",
+                    "service": "search",
+                    "environment": "production",
+                    "metric": "latency_p95_ms",
+                    "level": "critical",
+                    "title": "search p95 latency high",
+                    "rule": "p95 > 900ms",
+                    "fired_at": "2026-12-19T03:50:00Z",
+                    "resolved_at": None,
+                }
+            ],
+            "metric_windows": [
+                {
+                    "service": "search",
+                    "environment": "production",
+                    "from": "2026-12-19T03:50:00Z",
+                    "to": "2026-12-19T04:00:00Z",
+                    "latency_p95_ms": {"set": 1300},
+                }
+            ],
+        }
+    )
+    new_inc = backend.open_incident(
+        title="New search surge",
+        severity=2,
+        service="search",
+        summary="New surge",
+        requested_by="E1042",
+        alert_id="ALT-SRCH-NEW",
+    )
+    # 1. Resolved-incident approval rejected in check_production_approval.
+    with pytest.raises(policies.PolicyViolation, match="resolved incident INC-3402"):
+        policies.check_production_approval(
+            "scale",
+            "search",
+            "production",
+            approval_id="APR-0412",
+            replicas=9,
+            incident_id=new_inc["incident_id"],
+        )
+    # 2. Resolved-incident approval skipped in find_reusable_approval.
+    assert (
+        policies.find_reusable_approval(
+            "scale", "search", "production", replicas=9, incident_id=new_inc["incident_id"]
+        )
+        is None
+    )
+
+    # Create a granted approval bound to new_inc and verify same-incident vs cross-incident.
+    inc_b = backend.open_incident(
+        title="Unrelated search event",
+        severity=2,
+        service="search",
+        summary="Different problem",
+        requested_by="E1042",
+        alert_id=None,
+    ) if False else None  # noqa: SIM210
+
+    con = sqlite3.connect(os.environ["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, summary, "
+            "opened_at, opened_by, lead_id, mitigated_at, resolved_at) VALUES "
+            "('INC-9002', 'Other search issue', 2, 'search', 'production', NULL, 'Other', "
+            "'2026-12-19T03:55:00Z', 'E1042', 'E1102', NULL, NULL)"
+        )
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, reason, "
+            "requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) VALUES "
+            "('APR-9001', 'restart', 'search', 'production', NULL, NULL, 'Restart search', "
+            "'E1042', '2026-12-19T03:58:00Z', 'E1102', 'granted', '2026-12-19T03:59:00Z', 'ok', ?)",
+            (new_inc["incident_id"],),
+        )
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, reason, "
+            "requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) VALUES "
+            "('APR-9002', 'scale', 'catalogue', 'production', NULL, 10, 'Legacy unlinked scale', "
+            "'E1042', '2026-12-19T03:58:00Z', 'E1102', 'granted', '2026-12-19T03:59:00Z', 'ok', NULL)"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # 3. Same-incident reuse allowed (both check and find_reusable).
+    ok = policies.check_production_approval(
+        "restart", "search", "production", approval_id="APR-9001", incident_id=new_inc["incident_id"]
+    )
+    assert ok["approval"]["approval_id"] == "APR-9001"
+    reused = policies.find_reusable_approval(
+        "restart", "search", "production", incident_id=new_inc["incident_id"]
+    )
+    assert reused is not None and reused["approval_id"] == "APR-9001"
+
+    # 4. Different-incident reuse rejected and skipped.
+    with pytest.raises(policies.PolicyViolation, match="bound to incident"):
+        policies.check_production_approval(
+            "restart", "search", "production", approval_id="APR-9001", incident_id="INC-9002"
+        )
+    assert (
+        policies.find_reusable_approval("restart", "search", "production", incident_id="INC-9002")
+        is None
+    )
+
+    # 5. Missing incident_id rejected when approval is incident-bound.
+    with pytest.raises(policies.PolicyViolation, match="Pass incident_id"):
+        policies.check_production_approval(
+            "restart", "search", "production", approval_id="APR-9001", incident_id=None
+        )
+
+    # 6. Unbound legacy restart & scale approvals REJECTED on BOTH check and find_reusable!
+    con = sqlite3.connect(os.environ["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, reason, "
+            "requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) VALUES "
+            "('APR-9003', 'restart', 'catalogue', 'production', NULL, NULL, 'Legacy unlinked restart', "
+            "'E1042', '2026-12-19T03:58:00Z', 'E1102', 'granted', '2026-12-19T03:59:00Z', 'ok', NULL)"
+        )
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, reason, "
+            "requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) VALUES "
+            "('APR-9004', 'rollback', 'catalogue', 'production', 'dep-4313', NULL, 'Legacy unlinked rollback', "
+            "'E1042', '2026-12-19T03:58:00Z', 'E1102', 'granted', '2026-12-19T03:59:00Z', 'ok', NULL)"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    with pytest.raises(policies.PolicyViolation, match="no incident_id binding"):
+        policies.check_production_approval(
+            "restart", "catalogue", "production", approval_id="APR-9003", incident_id="INC-9002"
+        )
+    with pytest.raises(policies.PolicyViolation, match="no incident_id binding"):
+        policies.check_production_approval(
+            "restart", "catalogue", "production", approval_id="APR-9003", incident_id=None
+        )
+    with pytest.raises(policies.PolicyViolation, match="no incident_id binding"):
+        policies.check_production_approval(
+            "scale", "catalogue", "production", approval_id="APR-9002", replicas=10, incident_id="INC-9002"
+        )
+    with pytest.raises(policies.PolicyViolation, match="no incident_id binding"):
+        policies.check_production_approval(
+            "scale", "catalogue", "production", approval_id="APR-9002", replicas=10, incident_id=None
+        )
+    assert (
+        policies.find_reusable_approval(
+            "scale", "catalogue", "production", replicas=10, incident_id="INC-9002"
+        )
+        is None
+    )
+    assert (
+        policies.find_reusable_approval(
+            "restart", "catalogue", "production", incident_id="INC-9002"
+        )
+        is None
+    )
+
+    # Narrow legacy rollback exception (uniquely bound by deploy_id, e.g. S04 APR-0530):
+    rb_ok = policies.check_production_approval(
+        "rollback", "catalogue", "production", approval_id="APR-9004", deploy_id="dep-4313"
+    )
+    assert rb_ok["approval"]["approval_id"] == "APR-9004"
+    # Mismatched deploy_id on legacy rollback still rejected!
+    with pytest.raises(policies.PolicyViolation, match="does not match"):
+        policies.check_production_approval(
+            "rollback", "catalogue", "production", approval_id="APR-9004", deploy_id="dep-9999"
+        )
+
+    # 7. Wrong service/action/environment still rejected.
+    with pytest.raises(policies.PolicyViolation, match="does not match"):
+        policies.check_production_approval(
+            "restart", "cart", "production", approval_id="APR-9001", incident_id=new_inc["incident_id"]
+        )
+
+
+def test_paging_includes_linked_alert_closure_and_blocks_sev3(load_scenario):
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T05:00:00Z",
+            "alerts": [
+                {
+                    "alert_id": "ALT-CHK-LINK2",
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": "latency_p95_ms",
+                    "level": "critical",
+                    "title": "checkout latency high",
+                    "rule": "p95 > 1500ms",
+                    "fired_at": "2026-12-19T04:50:00Z",
+                    "resolved_at": None,
+                },
+                {
+                    "alert_id": "ALT-CHK-LINK3",
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": "latency_p95_ms",
+                    "level": "warning",
+                    "title": "checkout minor spike",
+                    "rule": "p95 > 1500ms",
+                    "fired_at": "2026-12-19T04:52:00Z",
+                    "resolved_at": "2026-12-19T04:55:00Z",
+                },
+            ],
+            "metric_windows": [
+                {
+                    "service": "inventory",
+                    "environment": "production",
+                    "from": "2026-12-19T04:50:00Z",
+                    "to": "2026-12-19T05:00:00Z",
+                    "latency_p95_ms": {"set": 600},
+                }
+            ],
+        }
+    )
+    # Sev 2 inventory incident linked to checkout alert -> checkout owner E2315 IS allowed.
+    inc2 = backend.open_incident(
+        title="Checkout slow due to inventory",
+        severity=2,
+        service="inventory",
+        summary="Inventory latency impacting checkout",
+        requested_by="E1042",
+        alert_id="ALT-CHK-LINK2",
+    )
+    assert policies.check_paging_allowed("E2315", incident_id=inc2["incident_id"])["allowed"] is True
+    # Unrelated owner (search E2604) still blocked.
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_paging_allowed("E2604", incident_id=inc2["incident_id"])
+
+    # Sev 3 paging remains strictly forbidden even with a linked Tier 1 alert.
+    con = sqlite3.connect(os.environ["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, summary, "
+            "opened_at, opened_by, lead_id, mitigated_at, resolved_at) VALUES "
+            "('INC-9003', 'Minor spike', 3, 'inventory', 'production', 'ALT-CHK-LINK3', 'Minor', "
+            "'2026-12-19T04:56:00Z', 'E1042', 'E1102', NULL, NULL)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(policies.PolicyViolation, match="Sev 3"):
+        policies.check_paging_allowed("E2315", incident_id="INC-9003")

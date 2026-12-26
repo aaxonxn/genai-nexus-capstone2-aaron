@@ -549,6 +549,62 @@ def verify_approver_authority(approval: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_incident_id(incident_id: str | None) -> str | None:
+    if not incident_id or not str(incident_id).strip():
+        return None
+    return str(incident_id).strip().upper()
+
+
+def _check_approval_incident_scope(
+    approval: dict[str, Any],
+    incident_id: str | None,
+) -> str | None:
+    """Validate that ``approval`` is eligible for ``incident_id``.
+
+    Returns None when valid, or a short reason string when ineligible.
+    - Approvals linked to a ``resolved`` incident are always rejected.
+    - Approvals linked to an incident cannot be used for a different incident
+      or without specifying that matching ``incident_id``.
+    - Unbound approvals (``incident_id=None``):
+      * Rejected for production ``restart`` and ``scale`` (must bind to an active incident).
+      * Allowed solely for exact-target ``rollback`` (uniquely bound by live ``deploy_id``)
+        to preserve compatibility with official pre-seeded rollback fixtures (e.g. ``S04`` ``APR-0530``).
+    """
+    apr_iid = _normalize_incident_id(approval.get("incident_id"))
+    req_iid = _normalize_incident_id(incident_id)
+    act = str(approval.get("action") or "").strip().lower()
+
+    if apr_iid is not None:
+        try:
+            linked_inc = backend.get_incident(apr_iid)
+        except BackendError:
+            return f"Approval {approval.get('approval_id')} references missing incident {apr_iid}."
+        if linked_inc.get("status") == "resolved":
+            return (
+                f"Approval {approval.get('approval_id')} belongs to resolved incident {apr_iid} "
+                "and cannot be reused for a new change. Request a fresh approval."
+            )
+        if req_iid is None:
+            return (
+                f"Approval {approval.get('approval_id')} is bound to incident {apr_iid}. "
+                f"Pass incident_id='{apr_iid}' explicitly to use it."
+            )
+        if req_iid != apr_iid:
+            return (
+                f"Approval {approval.get('approval_id')} is bound to incident {apr_iid}, "
+                f"not {req_iid}. Request an approval for {req_iid}."
+            )
+        return None
+
+    # Unbound legacy approval (apr_iid is None).
+    if act == "rollback":
+        return None
+    return (
+        f"Approval {approval.get('approval_id')} ({act}) has no incident_id binding. "
+        f"Production {act} approvals must be bound to an active incident."
+    )
+
+
 def check_production_approval(
     action: str,
     service: str,
@@ -556,6 +612,7 @@ def check_production_approval(
     approval_id: str | None = None,
     deploy_id: str | None = None,
     replicas: int | None = None,
+    incident_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify a granted, authorized, exact-matching approval for a production change."""
     env = normalize_environment(environment)
@@ -599,6 +656,10 @@ def check_production_approval(
             f"environment={env}, deploy_id={deploy_id}, replicas={replicas}."
         )
 
+    scope_error = _check_approval_incident_scope(approval, incident_id)
+    if scope_error:
+        raise PolicyViolation(scope_error)
+
     authority = verify_approver_authority(approval)
     return {"exempt": False, "approval": approval, "authority": authority}
 
@@ -609,12 +670,15 @@ def find_reusable_approval(
     environment: str,
     deploy_id: str | None = None,
     replicas: int | None = None,
+    incident_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Check existing approvals for an exact match to prevent duplicate requests.
+    """Check existing approvals for an exact, incident-scoped match to prevent duplicates.
 
-    - granted: reusable if approver authority is valid; return with reused=True.
-    - pending: reusable to avoid duplicate pending tickets; return with reused=True.
-    - rejected: NOT reusable for execution; raises PolicyViolation to prevent blind retry.
+    - granted: reusable iff incident scope matches (not resolved, not another incident)
+      and approver authority is valid; returns with reused=True.
+    - pending: reusable iff incident scope matches; returns with reused=True.
+    - rejected: NOT reusable for execution; raises PolicyViolation iff matching active
+      incident scope (or unlinked) to prevent blind resubmission.
     """
     act = normalize_action(action)
     svc = normalize_service(service)
@@ -624,6 +688,7 @@ def find_reusable_approval(
         row
         for row in existing
         if approval_matches(row, act, svc, env, deploy_id=deploy_id, replicas=replicas)
+        and _check_approval_incident_scope(row, incident_id) is None
     ]
     if not matches:
         return None
@@ -756,7 +821,15 @@ def check_paging_allowed(
             f"Paging is forbidden for Sev 3 incident {incident['incident_id']} (Severity Policy §6)."
         )
 
-    closure = get_dependency_closure(incident["service"], incident["environment"])
+    closure = list(get_dependency_closure(incident["service"], incident["environment"]))
+    if incident["environment"] == "production":
+        alert_svc = _linked_alert_production_service(incident.get("alert_id"))
+        if alert_svc:
+            seen = set(closure)
+            for target in get_dependency_closure(alert_svc, "production"):
+                if target not in seen:
+                    seen.add(target)
+                    closure.append(target)
     catalog = {s["service"]: s for s in backend.list_services(environment="production")}
 
     if severity == 1:

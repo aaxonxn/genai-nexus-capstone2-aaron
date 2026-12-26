@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -21,6 +22,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TOOL_CALL_TIMEOUT_SECONDS = 30.0
 
 _FORWARDED_ENV_KEYS = (
     "PATH",
@@ -51,8 +53,10 @@ def build_mcp_server_env(source_env: dict[str, str] | None = None) -> dict[str, 
         val = src.get(key)
         if val is not None and val != "":
             env[key] = val
-    # Hard defense in depth: ensure no API key can ever slip in.
-    env.pop("GEMINI_API_KEY", None)
+    # Hard defense in depth: ensure no Gemini API key or config can ever slip in.
+    for key in list(env.keys()):
+        if key.upper().startswith("GEMINI_"):
+            env.pop(key, None)
     return env
 
 
@@ -96,12 +100,32 @@ class ToolCallOutcome:
     duration_ms: float
 
 
+def _resolve_tool_timeout(override: float | None) -> float:
+    if override is not None:
+        return max(0.01, float(override))
+    raw = os.environ.get("MCP_TOOL_TIMEOUT_SECONDS")
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TOOL_CALL_TIMEOUT_SECONDS
+
+
 class VeldraMCPClient:
     """Session-scoped async wrapper around an official MCP Python SDK ClientSession."""
 
-    def __init__(self, session: ClientSession) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        *,
+        tool_timeout_seconds: float | None = None,
+    ) -> None:
         self._session = session
         self._tools: dict[str, DiscoveredTool] = {}
+        self._tool_timeout_seconds = _resolve_tool_timeout(tool_timeout_seconds)
 
     async def discover_tools(self) -> list[DiscoveredTool]:
         """Query the MCP server for tools and build LLM-safe schemas."""
@@ -136,6 +160,7 @@ class VeldraMCPClient:
         arguments: dict[str, Any] | None,
         *,
         user_id: str,
+        timeout_seconds: float | None = None,
     ) -> ToolCallOutcome:
         """Invoke a discovered MCP tool, injecting verified `requested_by` if needed.
 
@@ -162,8 +187,32 @@ class VeldraMCPClient:
         if spec.inject_requested_by:
             safe_args["requested_by"] = str(user_id).strip().upper()
 
+        eff_timeout = (
+            max(0.01, float(timeout_seconds))
+            if timeout_seconds is not None
+            else self._tool_timeout_seconds
+        )
         try:
-            call_result = await self._session.call_tool(name, safe_args)
+            call_result = await asyncio.wait_for(
+                self._session.call_tool(name, safe_args),
+                timeout=eff_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            # Never auto-retry: a mutating MCP tool may have completed on the server
+            # even though the client timed out waiting for the response.
+            return ToolCallOutcome(
+                name=name,
+                arguments=safe_args,
+                ok=False,
+                result=None,
+                error=(
+                    f"TimeoutError: MCP tool {name!r} timed out after {eff_timeout:.2f}s. "
+                    "The server may still have completed the operation; inspect live state "
+                    "before retrying any mutating action."
+                ),
+                duration_ms=duration_ms,
+            )
         except Exception as exc:
             duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return ToolCallOutcome(

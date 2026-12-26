@@ -66,3 +66,41 @@ def test_trace_writer_fails_gracefully_on_unwritable_path(tmp_path: Path):
         )
         is False
     )
+
+
+def test_trace_writer_redacts_secret_values_in_free_text_and_logs_nudge_flag(tmp_path: Path):
+    s_aiza = "AIzaSyFakeSecretValue_1234567890abcdef"
+    s_aq = "AQ.FakeSecretValue_0987654321fedcba"
+    s_bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.fake.sig"
+    writer = TraceWriter("redact-test", traces_dir=tmp_path)
+    ok = writer.record_turn(
+        turn_index=1,
+        user_id="E1042",
+        user_message=f"Check ALT-7811 using key {s_aiza} and Bearer {s_bearer}",
+        assistant_message=f"Investigated dep-4471 (note: {s_aq}). No secret leaked.",
+        tool_calls=[
+            {
+                "name": "search_logs",
+                "arguments": {"query": "https://example.invalid/?api_key=querySecret99"},
+                "ok": False,
+                "result": {"entries": [{"message": f"bad env GEMINI_API_KEY_2={s_aq} on INC-3403"}]},
+                "error": f"Auth failed with Bearer {s_bearer}",
+                "duration_ms": 5.0,
+            }
+        ],
+        duration_ms=10.0,
+        errors=[f"ClientError key={s_aiza}"],
+        model="gemini-3.5-flash-lite",
+        stop_reason="completed",
+        policy_nudge_sent=True,
+    )
+    assert ok is True
+    raw = writer.path.read_text(encoding="utf-8")
+    for secret in (s_aiza, s_aq, s_bearer, "querySecret99"):
+        assert secret not in raw
+    row = json.loads(raw.splitlines()[0])
+    assert row["policy_nudge_sent"] is True
+    # Ordinary operational IDs are preserved untouched.
+    assert "ALT-7811" in row["user_message"]
+    assert "dep-4471" in row["assistant_message"]
+    assert "INC-3403" in row["tool_calls"][0]["result"]["entries"][0]["message"]

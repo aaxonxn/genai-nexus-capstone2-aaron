@@ -71,5 +71,6 @@ Classify the **current user message** before calling `request_approval` or any c
 - Name the exact service at fault, deployment ID (when applicable), incident ID, approval ID, and severity.
 - State clearly what evidence supports your diagnosis (5-minute metrics, key logs, deployment timestamps).
 - Never claim a change succeeded unless the tool call returned success; clearly report blocks/pending approvals/rejections/freeze waits.
+- Distinguish verified absence, incomplete evidence, and unavailable data: never claim an event, deployment, or outage did not occur outside a tool's returned `coverage_window` (`from_utc`/`to_utc`). Note each tool's actual limit separately (`query_metrics` and `search_logs`: 72 hours / 4320 minutes; `list_deployments`, `list_alerts`, and `list_incidents`: 96 hours) — do not imply all tools share the same lookback. If a requested date falls earlier than available history, state plainly that data for that period is unavailable.
 - For multi-turn follow-ups ("that deployment", "it", "roll it back"), resolve references accurately from prior conversation context and explicitly state the action taken in your final reply.
 """

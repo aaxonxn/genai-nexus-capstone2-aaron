@@ -858,3 +858,38 @@ def test_concurrent_cooldown_updates_do_not_lose_slots(tmp_path: Path):
         assert slot["status"] == "daily_quota_exhausted"
         assert slot["retry_after_source"] == "provider_confirmed"
         assert slot["retry_after"] is not None
+
+
+def test_default_http_timeout_and_no_fingerprint_in_invalid_creds_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from agent.gemini_key_manager import DEFAULT_HTTP_TIMEOUT_SECONDS
+
+    mgr_default = GeminiKeyManager(
+        env={"GEMINI_API_KEY_1": "timeout-default-key"},
+        state_file=tmp_path / "td.json",
+    )
+    assert mgr_default._http_timeout_s == DEFAULT_HTTP_TIMEOUT_SECONDS == 60.0
+
+    mgr_custom = GeminiKeyManager(
+        env={"GEMINI_API_KEY_1": "timeout-custom-key", "GEMINI_HTTP_TIMEOUT_SECONDS": "25"},
+        state_file=tmp_path / "tc.json",
+    )
+    assert mgr_custom._http_timeout_s == 25.0
+
+    bad_key = "AQ.InvalidCredLogCheck_1234567890abcd"
+    fp = compute_key_fingerprint(bad_key)
+    mgr_log = GeminiKeyManager(
+        env={"GEMINI_API_KEY_1": bad_key, "GEMINI_API_KEY_2": "valid-fallback-key"},
+        state_file=tmp_path / "log.json",
+        client_factory=_make_client_factory(
+            {
+                bad_key: [FakeAPIError("401 UNAUTHENTICATED: bad key", code=401)],
+                "valid-fallback-key": [_make_text_response("ok")],
+            }
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        mgr_log.generate_content(contents=[], config=genai_types.GenerateContentConfig())
+    assert bad_key not in caplog.text
+    assert fp not in caplog.text

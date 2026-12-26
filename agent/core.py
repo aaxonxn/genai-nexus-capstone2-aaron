@@ -38,7 +38,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 DEFAULT_MAX_TOOL_STEPS = 16
-DEFAULT_MAX_RETRIES = 5
 
 _RETRY_DELAY_RE = re.compile(r"(?:retryDelay['\"]?\s*[:=]\s*['\"]?|retry in\s+)(\d+(?:\.\d+)?)s", re.IGNORECASE)
 
@@ -96,14 +95,6 @@ def _build_gemini_tools(tools: list[DiscoveredTool]) -> list[genai_types.Tool]:
         for tool in tools
     ]
     return [genai_types.Tool(function_declarations=declarations)]
-
-
-def _is_transient_error(exc: Exception) -> bool:
-    msg = f"{type(exc).__name__}: {exc}".lower()
-    return any(
-        token in msg
-        for token in ("429", "rate limit", "resource_exhausted", "500", "502", "503", "504", "timeout", "unavailable")
-    )
 
 
 class GeminiLLMClient:
@@ -225,6 +216,7 @@ class _SessionState:
         self.history: list[Any] = []
         self.turn_count: int = 0
         self.opened_alert_ids: set[str] = set()
+        self.paged_incident_leads: set[tuple[str, str]] = set()
 
 
 _DIAGNOSTIC_TOOLS = frozenset(
@@ -283,6 +275,145 @@ def _find_unlinked_investigated_alerts(
         seen.add(alert_id)
         missing.append(alert_id)
     return missing
+
+
+def _find_unpaged_sev1_incidents(
+    tool_trace: list[dict[str, Any]],
+    prior_paged_incident_leads: set[tuple[str, str]] | None = None,
+    *,
+    user_message: str = "",
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return ``(verified_unpaged, needs_verification)`` for active production Sev 1 incidents.
+
+    - ``verified_unpaged``: incidents from ``get_incident`` / ``open_incident`` (which include
+      ``pages``) where the current on-shift lead has NOT been paged.
+    - ``needs_verification``: incidents seen only in ``list_incidents`` (which omits ``pages``)
+      that belong to the current investigation (ID mentioned in ``user_message`` or service
+      investigated this turn), so the model checks ``get_incident`` before paging and never
+      infers missing paging details or creates duplicate pages.
+    """
+    current_lead_id: str | None = None
+    for tc in tool_trace:
+        if not tc.get("ok") or tc.get("name") != "get_on_call":
+            continue
+        if (tc.get("arguments") or {}).get("at"):
+            continue
+        res = tc.get("result")
+        if isinstance(res, dict):
+            lead = res.get("incident_lead")
+            if isinstance(lead, dict) and lead.get("employee_id"):
+                current_lead_id = str(lead["employee_id"]).strip().upper()
+    if not current_lead_id:
+        return [], []
+
+    already_paged = {
+        (str(i).strip().upper(), str(e).strip().upper())
+        for i, e in (prior_paged_incident_leads or set())
+        if i and e
+    }
+    for tc in tool_trace:
+        if tc.get("ok") and tc.get("name") == "page_employee":
+            args = tc.get("arguments") or {}
+            iid = args.get("incident_id")
+            emp = str(args.get("employee_id") or "").strip().upper()
+            if iid and emp:
+                already_paged.add((str(iid).strip().upper(), emp))
+
+    # Services & IDs relevant to the current investigation (prevents paging unrelated incidents).
+    investigated_services: set[str] = set()
+    msg_upper = str(user_message or "").upper()
+    for tc in tool_trace:
+        if not tc.get("ok"):
+            continue
+        name = tc.get("name")
+        args = tc.get("arguments") or {}
+        if name in _DIAGNOSTIC_TOOLS and args.get("service"):
+            investigated_services.add(str(args["service"]).strip().lower())
+        elif name == "get_alert":
+            res = tc.get("result")
+            if isinstance(res, dict):
+                rec = res.get("record") if isinstance(res.get("record"), dict) else res
+                if rec.get("service"):
+                    investigated_services.add(str(rec["service"]).strip().lower())
+
+    verified_incident_ids: set[str] = set()
+    verified_unpaged: list[tuple[str, str]] = []
+    seen_verified: set[str] = set()
+
+    # Pass 1: inspect authoritative records containing `pages`.
+    for tc in tool_trace:
+        if not tc.get("ok") or tc.get("name") not in ("get_incident", "open_incident"):
+            continue
+        res = tc.get("result")
+        if not isinstance(res, dict):
+            continue
+        if tc.get("name") == "open_incident":
+            record = res.get("incident") if isinstance(res.get("incident"), dict) else res
+        else:
+            record = res.get("record") if isinstance(res.get("record"), dict) else res
+        iid = str(record.get("incident_id") or "").strip().upper()
+        if iid:
+            verified_incident_ids.add(iid)
+        if str(record.get("environment") or "").strip().lower() != "production":
+            continue
+        if str(record.get("status") or "").strip().lower() != "open":
+            continue
+        sev_raw = str(record.get("severity") or "").strip().lower()
+        if sev_raw not in ("1", "sev 1", "sev1"):
+            continue
+        if not iid or (iid, current_lead_id) in already_paged or iid in seen_verified:
+            continue
+        pages = record.get("pages") or []
+        lead_already_paged = any(
+            isinstance(p, dict)
+            and isinstance(p.get("to"), dict)
+            and str(p["to"].get("employee_id") or "").strip().upper() == current_lead_id
+            for p in pages
+        )
+        if lead_already_paged:
+            continue
+        seen_verified.add(iid)
+        verified_unpaged.append((iid, current_lead_id))
+
+    # Pass 2: inspect `list_incidents` entries lacking `pages` — ONLY for incidents relevant
+    # to the current investigation and never already checked via get_incident/open_incident.
+    needs_verification: list[tuple[str, str]] = []
+    seen_unverified: set[str] = set()
+    for tc in tool_trace:
+        if not tc.get("ok") or tc.get("name") != "list_incidents":
+            continue
+        res = tc.get("result")
+        if not isinstance(res, dict):
+            continue
+        entries = res.get("entries")
+        if not isinstance(entries, list):
+            continue
+        for record in entries:
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("environment") or "").strip().lower() != "production":
+                continue
+            if str(record.get("status") or "").strip().lower() != "open":
+                continue
+            sev_raw = str(record.get("severity") or "").strip().lower()
+            if sev_raw not in ("1", "sev 1", "sev1"):
+                continue
+            iid = str(record.get("incident_id") or "").strip().upper()
+            if (
+                not iid
+                or iid in verified_incident_ids
+                or iid in seen_unverified
+                or (iid, current_lead_id) in already_paged
+            ):
+                continue
+            svc = str(record.get("service") or "").strip().lower()
+            is_in_scope = (iid in msg_upper) or (bool(svc) and svc in investigated_services)
+            if not is_in_scope:
+                continue
+            seen_unverified.add(iid)
+            needs_verification.append((iid, current_lead_id))
+
+    return verified_unpaged, needs_verification
 
 
 _SESSIONS: dict[str, _SessionState] = {}
@@ -347,25 +478,54 @@ async def _run_turn_async(
                 if not policy_nudge_sent and step < max_steps - 1
                 else []
             )
-            if unlinked:
+            unpaged_sev1, unverified_sev1 = (
+                _find_unpaged_sev1_incidents(
+                    tool_trace,
+                    state.paged_incident_leads,
+                    user_message=message,
+                )
+                if not policy_nudge_sent and step < max_steps - 1
+                else ([], [])
+            )
+            if unlinked or unpaged_sev1 or unverified_sev1:
                 policy_nudge_sent = True
                 if model_turn.raw_content is not None:
                     state.history.append(model_turn.raw_content)
                 elif model_turn.text:
                     state.history.append(_make_model_text_content(model_turn.text))
-                alert_list = ", ".join(unlinked)
-                state.history.append(
-                    _make_user_content(
-                        f"Policy check before finishing: you investigated production alert(s) "
-                        f"{alert_list} using get_alert and diagnostic tools, and no incident is "
-                        "linked yet. Per Severity Policy §3, every investigated production alert "
-                        "(including one that already resolved) must have one incident opened via "
-                        "open_incident(alert_id=...) recording your findings and severity from "
-                        "5-minute averages (Sev 3 if resolved and below Sev 2, kept open). "
-                        "Do NOT make any unrequested service changes. Open the incident(s) now, "
-                        "then provide your final reply."
+                parts: list[str] = ["Policy check before finishing:"]
+                if unlinked:
+                    alert_list = ", ".join(unlinked)
+                    parts.append(
+                        f"- You investigated production alert(s) {alert_list} using get_alert and "
+                        "diagnostic tools, and no incident is linked yet. Per Severity Policy §3, "
+                        "every investigated production alert (including one that already resolved) "
+                        "must have one incident opened via open_incident(alert_id=...) recording "
+                        "your findings and severity from 5-minute averages (Sev 3 if resolved and "
+                        "below Sev 2, kept open)."
                     )
+                if unpaged_sev1:
+                    items = ", ".join(f"{iid} (lead {lead_id})" for iid, lead_id in unpaged_sev1)
+                    parts.append(
+                        f"- Active production Sev 1 incident(s) {items} have not yet paged the "
+                        "on-shift incident lead. Per Severity Policy §6, page the on-shift incident "
+                        "lead immediately via page_employee(employee_id=..., incident_id=..., ...) "
+                        "independently of any approval or remediation request."
+                    )
+                if unverified_sev1:
+                    items = ", ".join(f"{iid} (lead {lead_id})" for iid, lead_id in unverified_sev1)
+                    parts.append(
+                        f"- Active production Sev 1 incident(s) {items} appeared in list_incidents "
+                        "(which omits paging history). Call get_incident to verify whether the "
+                        "on-shift incident lead has already been paged; if not, page them "
+                        "immediately via page_employee(employee_id=..., incident_id=..., ...) "
+                        "independently of any approval or remediation request."
+                    )
+                parts.append(
+                    "Do NOT make any unrequested service changes. Complete these mandatory "
+                    "policy steps now, then provide your final reply."
                 )
+                state.history.append(_make_user_content("\n".join(parts)))
                 continue
 
             final_reply = model_turn.text or "No response generated."
@@ -427,6 +587,13 @@ async def _run_turn_async(
                     aid = outcome.arguments.get("alert_id")
                     if aid:
                         state.opened_alert_ids.add(str(aid).strip().upper())
+                elif outcome.name == "page_employee":
+                    iid = outcome.arguments.get("incident_id")
+                    emp = outcome.arguments.get("employee_id")
+                    if iid and emp:
+                        state.paged_incident_leads.add(
+                            (str(iid).strip().upper(), str(emp).strip().upper())
+                        )
                 payload = {"ok": True, "result": outcome.result}
             responses.append((call, payload))
 
@@ -469,6 +636,7 @@ async def _run_turn_async(
         errors=errors,
         model=getattr(llm, "model_name", None),
         stop_reason=stop_reason,
+        policy_nudge_sent=policy_nudge_sent,
     )
     return final_reply
 

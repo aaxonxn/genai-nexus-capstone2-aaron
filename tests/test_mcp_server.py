@@ -499,3 +499,54 @@ async def test_s10_sev1_freeze_restart_and_all_read_tools(tmp_path: Path):
             {"incident_id": iid, "requested_by": "E1057", "status": "mitigated"},
         )
         assert not upd_res.isError
+
+
+@pytest.mark.asyncio
+async def test_coverage_window_metadata_across_time_windowed_tools(tmp_path: Path):
+    """Ensure metrics, logs, and deployments clearly report exact UTC coverage bounds."""
+    import datetime as dt
+
+    db10, audit10, now10 = _prepare_scenario(tmp_path, "S10")
+    now_dt = dt.datetime.fromisoformat(now10.replace("Z", "+00:00"))
+    async with _mcp_session(db10, audit10, now10) as session:
+        dep_res = _payload(await session.call_tool("list_deployments", {"service": "payments", "hours": 96}))
+        cw_dep = dep_res["coverage_window"]
+        assert cw_dep["tool"] == "list_deployments"
+        assert cw_dep["requested_hours"] == 96
+        assert cw_dep["max_supported_hours"] == 96
+        assert "96 hours" in cw_dep["coverage_note"]
+        assert cw_dep["from_utc"] == (now_dt - dt.timedelta(hours=96)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert cw_dep["to_utc"] == now10
+        assert "outside this window" in cw_dep["coverage_note"]
+
+        met_res = _payload(
+            await session.call_tool(
+                "query_metrics",
+                {"service": "payments", "metric": "error_rate_pct", "minutes": 1440, "step_minutes": 60},
+            )
+        )
+        cw_met = met_res["coverage_window"]
+        assert cw_met["tool"] == "query_metrics"
+        assert cw_met["requested_minutes"] == 1440
+        assert cw_met["max_supported_minutes"] == 4320
+        assert cw_met["max_supported_hours"] == 72
+        assert "72 hours" in cw_met["coverage_note"]
+        assert cw_met["from_utc"] == (now_dt - dt.timedelta(minutes=1440)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert cw_met["to_utc"] == now10
+
+        log_res = _payload(await session.call_tool("search_logs", {"service": "payments", "minutes": 4320}))
+        cw_log = log_res["coverage_window"]
+        assert cw_log["tool"] == "search_logs"
+        assert cw_log["requested_minutes"] == 4320
+        assert cw_log["max_supported_minutes"] == 4320
+        assert cw_log["max_supported_hours"] == 72
+        assert "72 hours" in cw_log["coverage_note"]
+        assert cw_log["from_utc"] == (now_dt - dt.timedelta(minutes=4320)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert cw_log["to_utc"] == now10
+
+        alr_res = _payload(await session.call_tool("list_alerts", {"hours": 24}))
+        assert alr_res["coverage_window"]["tool"] == "list_alerts"
+        assert alr_res["coverage_window"]["max_supported_hours"] == 96
+        inc_res = _payload(await session.call_tool("list_incidents", {"hours": 72}))
+        assert inc_res["coverage_window"]["tool"] == "list_incidents"
+        assert inc_res["coverage_window"]["max_supported_hours"] == 96

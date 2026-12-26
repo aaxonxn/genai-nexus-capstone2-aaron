@@ -332,3 +332,155 @@ def test_policy_nudge_fires_at_most_once_and_preserves_scope(tmp_path: Path):
     r_stubborn = respond("sess-stubborn", "E1094", "Look into ALT-7866.", llm=stubborn, source_env=env2, traces_dir=traces_dir)
     assert "Second skip" in r_stubborn
     assert len(stubborn.calls) == 3
+
+
+def test_find_unpaged_sev1_incidents_rules():
+    from agent.core import _find_unpaged_sev1_incidents
+
+    on_call = {
+        "name": "get_on_call",
+        "ok": True,
+        "arguments": {},
+        "result": {"incident_lead": {"employee_id": "E1121"}},
+    }
+    on_call_historical = {
+        "name": "get_on_call",
+        "ok": True,
+        "arguments": {"at": "2026-12-18T10:00:00Z"},
+        "result": {"incident_lead": {"employee_id": "E1102"}},
+    }
+    open_sev1 = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-5001"},
+        "result": {
+            "record": {
+                "incident_id": "INC-5001",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [],
+            }
+        },
+    }
+    sev1_already_paged_owner_only = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-5002"},
+        "result": {
+            "record": {
+                "incident_id": "INC-5002",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [{"to": {"employee_id": "E2208"}}],
+            }
+        },
+    }
+    sev1_already_paged_lead = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-5003"},
+        "result": {
+            "record": {
+                "incident_id": "INC-5003",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [{"to": {"employee_id": "E1121"}}],
+            }
+        },
+    }
+    sev2_open = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-5004"},
+        "result": {
+            "record": {
+                "incident_id": "INC-5004",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 2",
+                "pages": [],
+            }
+        },
+    }
+    sev1_mitigated = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-5005"},
+        "result": {
+            "record": {
+                "incident_id": "INC-5005",
+                "environment": "production",
+                "status": "mitigated",
+                "severity": "Sev 1",
+                "pages": [],
+            }
+        },
+    }
+
+    # Historical get_on_call(at=...) alone must NOT trigger.
+    assert _find_unpaged_sev1_incidents([on_call_historical, open_sev1]) == ([], [])
+    # Open Sev 1 without lead page triggers; owner-only page still requires lead page!
+    assert _find_unpaged_sev1_incidents(
+        [on_call, open_sev1, sev1_already_paged_owner_only, sev1_already_paged_lead, sev2_open, sev1_mitigated]
+    ) == ([("INC-5001", "E1121"), ("INC-5002", "E1121")], [])
+    # Paging the owner in a prior turn does NOT suppress paging the lead; paging the lead DOES.
+    assert _find_unpaged_sev1_incidents(
+        [on_call, open_sev1],
+        prior_paged_incident_leads={("INC-5001", "E2208")},
+    ) == ([("INC-5001", "E1121")], [])
+    assert _find_unpaged_sev1_incidents(
+        [on_call, open_sev1],
+        prior_paged_incident_leads={("INC-5001", "E1121")},
+    ) == ([], [])
+    # Same-turn successful page to the lead suppresses duplicate nudge.
+    assert _find_unpaged_sev1_incidents(
+        [
+            on_call,
+            open_sev1,
+            {"name": "page_employee", "ok": True, "arguments": {"incident_id": "INC-5001", "employee_id": "E1121"}, "result": {}},
+        ]
+    ) == ([], [])
+
+    # list_incidents omits `pages`: qualifying in-scope open Sev 1 goes to `needs_verification`,
+    # NOT `verified_unpaged`. Unrelated/historical/mitigated/Sev 2 entries are ignored.
+    listed = {
+        "name": "list_incidents",
+        "ok": True,
+        "arguments": {"status": "active"},
+        "result": {
+            "entries": [
+                {"incident_id": "INC-6001", "environment": "production", "status": "open", "severity": "Sev 1", "service": "payments"},
+                {"incident_id": "INC-6002", "environment": "production", "status": "open", "severity": "Sev 1", "service": "search"},
+                {"incident_id": "INC-6003", "environment": "production", "status": "mitigated", "severity": "Sev 1", "service": "payments"},
+                {"incident_id": "INC-6004", "environment": "production", "status": "open", "severity": "Sev 2", "service": "payments"},
+                {"incident_id": "INC-6005", "environment": "staging", "status": "open", "severity": "Sev 1", "service": "payments"},
+            ]
+        },
+    }
+    diag_payments = {"name": "query_metrics", "ok": True, "arguments": {"service": "payments"}, "result": {}}
+    # In-scope by service (payments) -> INC-6001 needs verification; unrelated search INC-6002 ignored.
+    assert _find_unpaged_sev1_incidents([on_call, listed, diag_payments]) == ([], [("INC-6001", "E1121")])
+    # In-scope by explicit mention in user message -> INC-6002 included too.
+    assert _find_unpaged_sev1_incidents([on_call, listed], user_message="Check INC-6002 please.") == (
+        [],
+        [("INC-6002", "E1121")],
+    )
+    # Already verified via get_incident (with lead page) -> NOT re-flagged in needs_verification.
+    verified_6001 = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-6001"},
+        "result": {
+            "record": {
+                "incident_id": "INC-6001",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [{"to": {"employee_id": "E1121"}}],
+            }
+        },
+    }
+    assert _find_unpaged_sev1_incidents([on_call, listed, diag_payments, verified_6001]) == ([], [])
