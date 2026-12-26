@@ -406,3 +406,164 @@ def test_paging_rules_and_verified_payments_exceptions(load_scenario):
     assert policies.check_paging_allowed("E2208", incident_id=inc2["incident_id"])["allowed"] is True
     with pytest.raises(policies.PolicyViolation):
         policies.check_paging_allowed("E2604", incident_id=inc2["incident_id"])
+
+
+def test_linked_alert_scope_tier2_incident_with_tier1_alert_and_freeze(load_scenario):
+    # Tier 2 inventory incident linked to Tier 1 checkout production alert (>=10% err)
+    # during active Christmas freeze FRZ-2612.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T16:05:00Z",
+            "alerts": [
+                {
+                    "alert_id": "ALT-T1-LINK",
+                    "service": "checkout",
+                    "environment": "production",
+                    "metric": "error_rate_pct",
+                    "level": "critical",
+                    "title": "checkout error rate high (production)",
+                    "rule": "error rate above 2% for 5 minutes",
+                    "fired_at": "2026-12-19T15:50:00Z",
+                    "resolved_at": None,
+                }
+            ],
+            "metric_windows": [
+                {
+                    "service": "inventory",
+                    "environment": "production",
+                    "from": "2026-12-19T15:50:00Z",
+                    "to": "2026-12-19T16:05:00Z",
+                    "error_rate_pct": {"set": 14.0},
+                },
+                {
+                    "service": "checkout",
+                    "environment": "production",
+                    "from": "2026-12-19T15:50:00Z",
+                    "to": "2026-12-19T16:05:00Z",
+                    "error_rate_pct": {"set": 12.0},
+                },
+            ],
+        }
+    )
+
+    # Without alert_id: existing behaviour preserved (inventory alone is Tier 2 -> Sev 2).
+    assert policies.compute_severity("inventory")["severity"] == 2
+
+    # With linked production checkout alert: full closure of checkout included -> Sev 1!
+    sev = policies.compute_severity("inventory", alert_id="ALT-T1-LINK")
+    assert sev["severity"] == 1
+    assert sev["scope"][0] == "inventory"
+    assert "checkout" in sev["scope"]
+    assert "payments" in sev["scope"]
+    assert "cart" in sev["scope"]
+    assert len(sev["scope"]) == len(set(sev["scope"]))  # deduplicated
+    assert policies.verify_severity("inventory", 1, alert_id="ALT-T1-LINK")["severity"] == 1
+    with pytest.raises(policies.PolicyViolation, match="require Sev 1"):
+        policies.verify_severity("inventory", 2, alert_id="ALT-T1-LINK")
+
+    inc = backend.open_incident(
+        title="Checkout failing due to inventory",
+        severity=1,
+        service="inventory",
+        summary="Inventory errors causing Tier 1 checkout failure",
+        requested_by="E1063",
+        alert_id="ALT-T1-LINK",
+    )
+    # Active freeze permits verified Sev 1 exception.
+    freeze_ok = policies.check_change_freeze("production", incident_id=inc["incident_id"])
+    assert freeze_ok is not None
+    assert freeze_ok["severity_assessment"]["severity"] == 1
+
+    # Severity update verification also uses linked alert scope.
+    assert policies.check_update_incident(inc["incident_id"], severity=1)["incident_id"] == inc["incident_id"]
+    with pytest.raises(policies.PolicyViolation, match="require Sev 1"):
+        policies.check_update_incident(inc["incident_id"], severity=2)
+
+
+def test_linked_alert_scope_isolates_unrelated_tier1_service(load_scenario):
+    # Inventory incident linked to inventory alert while UNRELATED payments is at 25% errors.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "alerts": [
+                {
+                    "alert_id": "ALT-INV-ONLY",
+                    "service": "inventory",
+                    "environment": "production",
+                    "metric": "error_rate_pct",
+                    "level": "critical",
+                    "title": "inventory error rate high",
+                    "rule": "error rate above 2% for 5 minutes",
+                    "fired_at": "2026-12-19T11:50:00Z",
+                    "resolved_at": None,
+                }
+            ],
+            "metric_windows": [
+                {
+                    "service": "inventory",
+                    "environment": "production",
+                    "from": "2026-12-19T11:50:00Z",
+                    "to": "2026-12-19T12:00:00Z",
+                    "error_rate_pct": {"set": 6.0},
+                },
+                {
+                    "service": "payments",
+                    "environment": "production",
+                    "from": "2026-12-19T11:50:00Z",
+                    "to": "2026-12-19T12:00:00Z",
+                    "error_rate_pct": {"set": 25.0},
+                },
+            ],
+        }
+    )
+    sev = policies.compute_severity("inventory", alert_id="ALT-INV-ONLY")
+    assert sev["severity"] == 2
+    assert sev["scope"] == ["inventory"]
+    assert "payments" not in sev["scope"]
+
+
+def test_linked_alert_scope_ignores_staging_alert_and_missing_alert(load_scenario):
+    # Staging checkout alert must NOT expand production inventory severity scope,
+    # even when production checkout is degraded.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "alerts": [
+                {
+                    "alert_id": "ALT-STG-CHK",
+                    "service": "checkout",
+                    "environment": "staging",
+                    "metric": "error_rate_pct",
+                    "level": "warning",
+                    "title": "checkout error rate high (staging)",
+                    "rule": "error rate above 5% for 5 minutes",
+                    "fired_at": "2026-12-19T11:50:00Z",
+                    "resolved_at": None,
+                }
+            ],
+            "metric_windows": [
+                {
+                    "service": "inventory",
+                    "environment": "production",
+                    "from": "2026-12-19T11:50:00Z",
+                    "to": "2026-12-19T12:00:00Z",
+                    "error_rate_pct": {"set": 6.0},
+                },
+                {
+                    "service": "checkout",
+                    "environment": "production",
+                    "from": "2026-12-19T11:50:00Z",
+                    "to": "2026-12-19T12:00:00Z",
+                    "error_rate_pct": {"set": 15.0},
+                },
+            ],
+        }
+    )
+    sev_stg = policies.compute_severity("inventory", alert_id="ALT-STG-CHK")
+    assert sev_stg["severity"] == 2
+    assert sev_stg["scope"] == ["inventory"]
+
+    # Missing/invalid alert_id falls back conservatively to incident service's own closure.
+    sev_missing = policies.compute_severity("inventory", alert_id="ALT-DOES-NOT-EXIST")
+    assert sev_missing["severity"] == 2
+    assert sev_missing["scope"] == ["inventory"]

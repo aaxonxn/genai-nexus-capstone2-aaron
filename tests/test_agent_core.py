@@ -85,7 +85,14 @@ def _setup_task(tmp_path: Path, task_id: str) -> tuple[dict[str, str], Path]:
 
 
 def test_missing_api_key_raises_clear_error(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for var in (
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEY_1",
+        "GEMINI_API_KEY_2",
+        "GEMINI_API_KEY_3",
+        "GEMINI_API_KEY_4",
+    ):
+        monkeypatch.delenv(var, raising=False)
     with pytest.raises(MissingCredentialsError, match="GEMINI_API_KEY"):
         GeminiLLMClient(api_key=None)
 

@@ -451,7 +451,12 @@ def register_tools(mcp: FastMCP) -> None:
             environment=environment,
             alert_id=alert_id,
         )
-        assessment = policies.verify_severity(service, severity, environment)
+        assessment = policies.verify_severity(
+            service,
+            severity,
+            environment,
+            alert_id=alert_id,
+        )
         incident = backend.open_incident(
             title=title,
             severity=assessment["severity"],

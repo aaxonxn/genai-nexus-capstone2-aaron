@@ -153,13 +153,34 @@ def get_dependency_closure(
     return visited
 
 
+def _linked_alert_production_service(alert_id: str | None) -> str | None:
+    """Return the canonical service for a linked production alert, else None.
+
+    Staging alerts never expand production severity scope. Missing/invalid linked
+    alert IDs fall back conservatively to None (callers like ``open_incident``
+    validate ``alert_id`` explicitly beforehand via ``check_no_duplicate_incident``).
+    """
+    if not alert_id or not str(alert_id).strip():
+        return None
+    try:
+        alert = backend.get_alert(alert_id)
+    except BackendError:
+        return None
+    if alert.get("environment") != "production":
+        return None
+    return normalize_service(alert["service"])
+
+
 def compute_severity(
     service: str,
     environment: str = "production",
+    alert_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute severity from 5-minute metric averages across the relevant closure.
 
-    Never inspects unrelated services outside the service's dependency closure.
+    When ``alert_id`` links a production alert, includes the ordered, deduplicated
+    union of the incident service's closure and the linked alert service's closure
+    (Severity Policy §2 & §3). Never inspects unrelated services.
     """
     svc = normalize_service(service)
     env = normalize_environment(environment)
@@ -169,7 +190,14 @@ def compute_severity(
         )
 
     catalog = {row["service"]: row for row in backend.list_services(environment="production")}
-    closure = get_dependency_closure(svc, "production")
+    closure = list(get_dependency_closure(svc, "production"))
+    alert_svc = _linked_alert_production_service(alert_id)
+    if alert_svc:
+        seen = set(closure)
+        for target in get_dependency_closure(alert_svc, "production"):
+            if target not in seen:
+                seen.add(target)
+                closure.append(target)
 
     sev1_hits: list[str] = []
     sev2_hits: list[str] = []
@@ -243,10 +271,11 @@ def verify_severity(
     service: str,
     proposed_severity: int | str,
     environment: str = "production",
+    alert_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify proposed severity matches 5-minute metrics across relevant dependencies."""
     proposed = parse_severity(proposed_severity)
-    assessment = compute_severity(service, environment)
+    assessment = compute_severity(service, environment, alert_id=alert_id)
     expected = assessment["severity"]
     if proposed != expected:
         summary_parts = []
@@ -371,7 +400,12 @@ def check_update_incident(
             )
 
     if severity is not None and incident["environment"] == "production":
-        verify_severity(incident["service"], severity, "production")
+        verify_severity(
+            incident["service"],
+            severity,
+            "production",
+            alert_id=incident.get("alert_id"),
+        )
 
     return incident
 
@@ -429,7 +463,11 @@ def check_change_freeze(
         )
 
     # Mandatory live 5-minute Sev 1 verification prevents severity inflation bypass.
-    assessment = compute_severity(incident["service"], "production")
+    assessment = compute_severity(
+        incident["service"],
+        "production",
+        alert_id=incident.get("alert_id"),
+    )
     if assessment["severity"] != 1:
         raise PolicyViolation(
             f"Production change freeze is active: {freeze_desc}. "
