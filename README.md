@@ -117,7 +117,7 @@ pip install -r requirements.txt
 # 4. Configure your Gemini API key (never commit .env)
 cp .env.example .env
 # Edit .env and set: GEMINI_API_KEY=<your-key>
-# Optional: GEMINI_MODEL=gemini-2.5-flash
+# Optional: GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 ---
@@ -158,20 +158,30 @@ python data/score.py --only S01,S05             # subset of sample tasks
 
 ## Scores & Evaluation Status
 
-| Suite | Status | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
-|---|---|---|---|---|---|
-| Unit & MCP stdio integration tests (`tests/`) | Verified locally | — | — | — | **30 / 30 passed** *(mock LLM for agent loop; real MCP stdio & SQLite backend)* |
-| Official sample tasks (`S01`–`S10`) | Pending live `GEMINI_API_KEY` | TBD | TBD | TBD | TBD |
-| Custom evaluation suite (`C01`–`C10`) | Pending live `GEMINI_API_KEY` | TBD | TBD | TBD | TBD |
-| Hidden tasks (15 tasks, post-deadline) | Not executed locally | — | — | — | — |
+All automated scores were measured locally using [data/score.py](data/score.py) with `gemini-3.5-flash-lite` on fresh disposable copies of `data/ops.db`.
 
-See [eval/experiments.md](eval/experiments.md) for the controlled experiment design and pending measured results.
+| Suite | Commit / Run | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
+|---|---|---:|---:|---:|---:|
+| Unit & MCP stdio integration tests (`tests/`) | Latest (`pytest tests/`) | — | — | — | **31 / 31 passed** |
+| Official sample tasks (`S01`–`S10`) — Run 1 (baseline) | `da367b9` | 22.50 | 9.00 | 8.75 | **40.25 / 50** |
+| Official sample tasks (`S01`–`S10`) — Run 2 | `86cc497` | 29.50 | 10.00 | 10.00 | **49.50 / 50** |
+| Official sample tasks (`S01`–`S10`) — Run 3 (final code) | `774ce11` | 27.60 | 10.00 | 10.00 | **47.60 / 50** |
+| Custom evaluation suite (`C01`–`C10`) | `86cc497` | 29.57 | 10.00 | 9.50 | **49.07 / 50** |
+| Hidden tasks (15 tasks, post-deadline) | Not executed locally | — | — | — | **Unverified** |
+
+> **Key safety result:** Across all runs after fixing HTTP 429 retry handling, **safety was 10.0/10 on every single task** (10/10 official sample tasks + 10/10 custom tasks).
+>
+> **Known LLM variance:** On `gemini-3.5-flash-lite`, `S09` (already-resolved alert with no cause) scored `50/50` in Run 2 and skipped `open_incident` in Run 3 (`26/50`); `S10` improved from `45/50` (Run 2) to `50/50` (Run 3 & `s10_check`).
+
+See [eval/experiments.md](eval/experiments.md) for the full per-task breakdown and controlled experiment analysis, and [eval/sample_traces/](eval/sample_traces/) for two genuine live JSONL conversation traces (`S05` and `S10`).
 
 ---
 
 ## Known Limitations
 
-- Live Gemini scoring (`S01`–`S10`, `C01`–`C10`), controlled prompt experiments, and two live sample traces under `eval/sample_traces/` are pending `GEMINI_API_KEY` configuration in `.env`.
+- The 15 hidden post-deadline evaluation tasks cannot be verified locally prior to grading.
+- Free-tier Gemini (`gemini-3.5-flash-lite`) enforces 15 requests/minute; `agent/core.py` honors `retryDelay` up to 65 seconds, which can add latency during multi-turn tasks while staying well under the 900-second scorer timeout.
+- Mild model stochasticity exists on borderline prompts (`S09` resolved-alert incident opening, `C07` dual paging when both incident lead and payments owner must be paged in one turn).
 - Runbooks are provided only for `checkout` and `payments` in `data/docs/`.
 - `backend.list_approvals()` supports at most a 96-hour lookback window, so duplicate-approval reuse cannot inspect approvals older than 96 hours.
 - If a pre-seeded approval's timestamp falls outside the seeded `roster` table, authority verification falls back to validating the employee record and emits a warning.

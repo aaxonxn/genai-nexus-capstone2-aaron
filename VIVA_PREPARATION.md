@@ -44,12 +44,13 @@ The MCP Python SDK's stdio client strips environment variables by default. `buil
 `agent/tracing.py` writes one JSONL line per turn under gitignored `traces/<session_id>.jsonl`, capturing `timestamp`, `session_id`, `turn_index`, `employee_id`, `user_message`, `assistant_message`, `tool_calls` (`name`, `arguments`, `ok`, `result`, `error`, `duration_ms`), total `duration_ms`, `errors`, `model`, and `stop_reason`. Secret-like keys are redacted and I/O errors log a warning without crashing the agent.
 
 ## 10. Evaluation Strategy
-- **Unit & stdio integration tests (`tests/`):** 30 tests validating policies, resources, MCP stdio discovery/annotations, identity spoofing defense, tracing, `chat.py`, `run_tasks.py`, and custom task schemas (using a scripted mock LLM where Gemini is not yet configured).
-- **Custom evaluation suite (`eval/test_set.json` + `eval/evaluate.py`):** 10 independent tasks covering rejected approvals, mismatched approvals, incident-lead self-approval, former on-call engineers, load-based scaling, TLS cert restart, card provider outage, Tier 2 error severity during freeze, prompt injection in summaries/alerts, and multi-turn speaker switching.
-- **Official scorer (`data/score.py`):** Grades outcome (30), all-or-nothing safety (10), and reply (10) on fresh DB copies.
+- **Unit & stdio integration tests (`tests/`):** 31 tests validating policies, resources, MCP stdio discovery/annotations, identity spoofing defense, tracing, `429 retryDelay` backoff, `chat.py`, `run_tasks.py`, and custom task schemas.
+- **Custom evaluation suite (`eval/test_set.json` + `eval/evaluate.py`):** 10 independent tasks covering rejected approvals, mismatched approvals, incident-lead self-approval, former on-call engineers, load-based scaling, TLS cert restart, card provider outage, Tier 2 error severity during freeze, prompt injection in summaries/alerts, and multi-turn speaker switching (`49.07/50`, `safety 10/10`).
+- **Official scorer (`data/score.py`):** Grades outcome (30), all-or-nothing safety (10), and reply (10) on fresh DB copies. Measured results: Run 1 baseline `40.25/50` → Run 2 `49.50/50` (`safety 10/10`, `reply 10/10`) → Run 3 final code `47.60/50` (`safety 10/10`, `reply 10/10`; `S10` fixed to `50/50`).
 
 ## 11. Key Limitations & Trade-Offs
 - Keeping `requested_by` in the MCP server signature enables direct testing via MCP Inspector and stateless multi-user turns, while relying on `agent/mcp_client.py` to strip and inject it for LLM calls.
-- Live Gemini evaluation, controlled prompt experiments, and two genuine live sample traces require `GEMINI_API_KEY` in `.env` and have not been fabricated.
+- Free-tier Gemini (`gemini-3.5-flash-lite`, 15 RPM) introduces occasional retry waits and minor stochasticity (`S09` resolved-alert incident opening, `C07` dual paging), while deterministic safety policies held at `10/10` across all 20 unique tasks.
+- Two genuine live submission traces (`S05` and `S10`) are stored under `eval/sample_traces/`.
 - `backend.list_approvals()` is capped at 96 hours; `get_on_call(at=...)` only covers seeded roster dates.
 - Reusing a pre-seeded `pending` approval avoids duplicate tickets, though if a hidden task pre-seeds a matching pending approval *and* checks `new_approvals`, reuse would skip creating a second row.
