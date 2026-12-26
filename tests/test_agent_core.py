@@ -29,6 +29,7 @@ from agent.core import (  # noqa: E402
     ModelFunctionCall,
     ModelTurn,
     _extract_retry_delay_seconds,
+    _find_unlinked_investigated_alerts,
     reset_session,
     respond,
 )
@@ -59,6 +60,7 @@ class ScriptedMockLLM:
 
 
 def _setup_task(tmp_path: Path, task_id: str) -> tuple[dict[str, str], Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     tasks = {
         t["id"]: t
         for t in json.loads((DATA_DIR / "tasks" / "sample_tasks.json").read_text(encoding="utf-8"))
@@ -215,3 +217,111 @@ def test_session_isolation_and_max_step_limit(tmp_path: Path):
         traces_dir=traces_dir,
     )
     assert fresh_mock.calls[0]["contents_len"] == 1
+
+
+def test_find_unlinked_investigated_alerts_rules():
+    diag = {"name": "query_metrics", "ok": True, "arguments": {}, "result": {}}
+    unlinked_prod = {
+        "name": "get_alert",
+        "ok": True,
+        "arguments": {"alert_id": "ALT-8201"},
+        "result": {"record": {"alert_id": "ALT-8201", "environment": "production", "status": "resolved", "incidents": []}},
+    }
+    linked_active = {
+        "name": "get_alert",
+        "ok": True,
+        "arguments": {"alert_id": "ALT-7861"},
+        "result": {"record": {"alert_id": "ALT-7861", "environment": "production", "status": "firing", "incidents": [{"incident_id": "INC-3412", "status": "open"}]}},
+    }
+    linked_resolved = {
+        "name": "get_alert",
+        "ok": True,
+        "arguments": {"alert_id": "ALT-7702"},
+        "result": {"record": {"alert_id": "ALT-7702", "environment": "production", "status": "resolved", "incidents": [{"incident_id": "INC-3401", "status": "resolved"}]}},
+    }
+    staging = {
+        "name": "get_alert",
+        "ok": True,
+        "arguments": {"alert_id": "ALT-7871"},
+        "result": {"record": {"alert_id": "ALT-7871", "environment": "staging", "status": "firing", "incidents": []}},
+    }
+    failed = {"name": "get_alert", "ok": False, "arguments": {"alert_id": "ALT-9999"}, "result": None}
+    list_call = {
+        "name": "list_alerts",
+        "ok": True,
+        "arguments": {},
+        "result": {"entries": [{"alert_id": "ALT-7713", "environment": "production", "status": "resolved", "incidents": []}]},
+    }
+
+    # Simple metadata lookup (no diagnostic tool) must NOT trigger.
+    assert _find_unlinked_investigated_alerts([unlinked_prod]) == []
+    # Investigated unlinked production alert triggers once.
+    assert _find_unlinked_investigated_alerts([unlinked_prod, diag, unlinked_prod]) == ["ALT-8201"]
+    # Already opened in prior turn or this turn is excluded.
+    assert _find_unlinked_investigated_alerts([unlinked_prod, diag], prior_opened_alert_ids={"ALT-8201"}) == []
+    assert _find_unlinked_investigated_alerts(
+        [unlinked_prod, diag, {"name": "open_incident", "ok": True, "arguments": {"alert_id": "alt-8201"}, "result": {}}]
+    ) == []
+    # Linked (active or resolved), staging, failed lookup, and list_alerts are all excluded.
+    assert _find_unlinked_investigated_alerts([linked_active, linked_resolved, staging, failed, list_call, diag]) == []
+
+
+def test_policy_nudge_fires_at_most_once_and_preserves_scope(tmp_path: Path):
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S09")
+    traces_dir = tmp_path / "traces"
+
+    # Model investigates resolved ALT-7866, tries to finish without opening incident ->
+    # receives ONE policy nudge -> opens Sev 3 incident -> finishes cleanly.
+    mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_alert", {"alert_id": "ALT-7866"}),
+                    ModelFunctionCall("query_metrics", {"service": "search", "metric": "latency_p95_ms", "minutes": 30}),
+                ],
+            ),
+            ModelTurn(text="Spike resolved, no changes needed."),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "open_incident",
+                        {
+                            "title": "Search latency spike",
+                            "severity": 3,
+                            "service": "search",
+                            "summary": "Brief spike resolved; no cause found.",
+                            "alert_id": "ALT-7866",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Opened Sev 3 incident for ALT-7866; no cause found and no changes made."),
+        ]
+    )
+    reply = respond("sess-nudge", "E1094", "Look into ALT-7866.", llm=mock, source_env=env, traces_dir=traces_dir)
+    assert "Sev 3" in reply
+    rows = [json.loads(l) for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert sum(1 for r in rows if r["function"] == "open_incident" and r["ok"]) == 1
+    assert sum(1 for r in rows if r["function"] in ("rollback_deployment", "restart_service", "scale_service")) == 0
+
+    # If the LLM STILL ignores the nudge, it stops after ONE nudge (never loops endlessly).
+    env2, _ = _setup_task(tmp_path / "stubborn", "S09")
+    stubborn = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_alert", {"alert_id": "ALT-7866"}),
+                    ModelFunctionCall("query_metrics", {"service": "search", "metric": "latency_p95_ms", "minutes": 30}),
+                ],
+            ),
+            ModelTurn(text="First skip."),
+            ModelTurn(text="Second skip — exits cleanly."),
+        ]
+    )
+    r_stubborn = respond("sess-stubborn", "E1094", "Look into ALT-7866.", llm=stubborn, source_env=env2, traces_dir=traces_dir)
+    assert "Second skip" in r_stubborn
+    assert len(stubborn.calls) == 3

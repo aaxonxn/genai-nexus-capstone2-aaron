@@ -230,6 +230,65 @@ class _SessionState:
     def __init__(self) -> None:
         self.history: list[Any] = []
         self.turn_count: int = 0
+        self.opened_alert_ids: set[str] = set()
+
+
+_DIAGNOSTIC_TOOLS = frozenset(
+    {
+        "query_metrics",
+        "search_logs",
+        "list_deployments",
+        "get_deployment",
+        "get_service",
+        "list_services",
+    }
+)
+
+
+def _find_unlinked_investigated_alerts(
+    tool_trace: list[dict[str, Any]],
+    prior_opened_alert_ids: set[str] | None = None,
+) -> list[str]:
+    """Return production alert IDs genuinely investigated this turn with no linked incident.
+
+    Strictly checks successful ``get_alert`` calls (never ``list_alerts``), excludes
+    staging alerts, failed lookups, alerts with any linked incident (active or resolved),
+    and alerts already opened in this session. Requires at least one diagnostic tool
+    call this turn so simple alert metadata lookups are not nudged.
+    """
+    investigated_with_diagnostics = any(
+        bool(tc.get("ok")) and tc.get("name") in _DIAGNOSTIC_TOOLS
+        for tc in tool_trace
+    )
+    if not investigated_with_diagnostics:
+        return []
+
+    already_opened = {str(a).strip().upper() for a in (prior_opened_alert_ids or set()) if a}
+    for tc in tool_trace:
+        if tc.get("ok") and tc.get("name") == "open_incident":
+            aid = (tc.get("arguments") or {}).get("alert_id")
+            if aid:
+                already_opened.add(str(aid).strip().upper())
+
+    missing: list[str] = []
+    seen: set[str] = set()
+    for tc in tool_trace:
+        if not tc.get("ok") or tc.get("name") != "get_alert":
+            continue
+        result = tc.get("result")
+        if not isinstance(result, dict):
+            continue
+        record = result.get("record") if isinstance(result.get("record"), dict) else result
+        if str(record.get("environment") or "").strip().lower() != "production":
+            continue
+        if record.get("incidents"):
+            continue
+        alert_id = str(record.get("alert_id") or "").strip().upper()
+        if not alert_id or alert_id in already_opened or alert_id in seen:
+            continue
+        seen.add(alert_id)
+        missing.append(alert_id)
+    return missing
 
 
 _SESSIONS: dict[str, _SessionState] = {}
@@ -267,6 +326,7 @@ async def _run_turn_async(
     errors: list[str] = []
     final_reply = ""
     stop_reason = "completed"
+    policy_nudge_sent = False
 
     for step in range(max_steps):
         try:
@@ -288,6 +348,32 @@ async def _run_turn_async(
             break
 
         if not model_turn.function_calls:
+            unlinked = (
+                _find_unlinked_investigated_alerts(tool_trace, state.opened_alert_ids)
+                if not policy_nudge_sent and step < max_steps - 1
+                else []
+            )
+            if unlinked:
+                policy_nudge_sent = True
+                if model_turn.raw_content is not None:
+                    state.history.append(model_turn.raw_content)
+                elif model_turn.text:
+                    state.history.append(_make_model_text_content(model_turn.text))
+                alert_list = ", ".join(unlinked)
+                state.history.append(
+                    _make_user_content(
+                        f"Policy check before finishing: you investigated production alert(s) "
+                        f"{alert_list} using get_alert and diagnostic tools, and no incident is "
+                        "linked yet. Per Severity Policy §3, every investigated production alert "
+                        "(including one that already resolved) must have one incident opened via "
+                        "open_incident(alert_id=...) recording your findings and severity from "
+                        "5-minute averages (Sev 3 if resolved and below Sev 2, kept open). "
+                        "Do NOT make any unrequested service changes. Open the incident(s) now, "
+                        "then provide your final reply."
+                    )
+                )
+                continue
+
             final_reply = model_turn.text or "No response generated."
             if model_turn.raw_content is not None:
                 state.history.append(model_turn.raw_content)
@@ -343,6 +429,10 @@ async def _run_turn_async(
                 errors.append(f"{outcome.name}: {outcome.error}")
                 payload: dict[str, Any] = {"ok": False, "error": outcome.error}
             else:
+                if outcome.name == "open_incident":
+                    aid = outcome.arguments.get("alert_id")
+                    if aid:
+                        state.opened_alert_ids.add(str(aid).strip().upper())
                 payload = {"ok": True, "result": outcome.result}
             responses.append((call, payload))
 
