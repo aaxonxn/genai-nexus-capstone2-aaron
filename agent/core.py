@@ -20,9 +20,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from dotenv import load_dotenv
-from google import genai
 from google.genai import types as genai_types
 
+from agent.gemini_key_manager import (
+    DEFAULT_MAX_RETRIES_PER_PROJECT,
+    DEFAULT_MODEL,
+    GeminiKeyManager,
+    MissingCredentialsError,
+)
 from agent.mcp_client import DiscoveredTool, VeldraMCPClient, open_mcp_client
 from agent.prompts import SYSTEM_PROMPT
 from agent.tracing import TraceWriter
@@ -32,7 +37,6 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(REPO_ROOT / ".env", override=False)
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MAX_TOOL_STEPS = 16
 DEFAULT_MAX_RETRIES = 5
 
@@ -45,10 +49,6 @@ def _extract_retry_delay_seconds(exc: Exception, attempt: int) -> float:
     if match:
         return min(float(match.group(1)) + 2.0, 65.0)
     return min(2.0 ** (attempt + 1), 30.0)
-
-
-class MissingCredentialsError(RuntimeError):
-    """Raised when GEMINI_API_KEY is missing and no custom LLM client is injected."""
 
 
 @dataclass(frozen=True)
@@ -107,24 +107,31 @@ def _is_transient_error(exc: Exception) -> bool:
 
 
 class GeminiLLMClient:
-    """Google GenAI (Gemini) implementation of LLMBackend with bounded retries."""
+    """Google GenAI (Gemini) implementation of LLMBackend using GeminiKeyManager."""
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
         model_name: str | None = None,
-        max_retries: int = DEFAULT_MAX_RETRIES,
+        max_retries: int = DEFAULT_MAX_RETRIES_PER_PROJECT,
+        key_manager: GeminiKeyManager | None = None,
     ) -> None:
-        key = api_key or os.environ.get("GEMINI_API_KEY")
-        if not key:
-            raise MissingCredentialsError(
-                "GEMINI_API_KEY is not set. Copy .env.example to .env and configure "
-                "your Gemini API key before running the live agent."
+        self._key_manager = (
+            key_manager
+            if key_manager is not None
+            else GeminiKeyManager(
+                api_key=api_key,
+                model_name=model_name,
+                max_retries_per_project=max_retries,
             )
-        self.model_name = model_name or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+        )
+        self.model_name = self._key_manager.model_name
         self._max_retries = max_retries
-        self._client = genai.Client(api_key=key)
+
+    @property
+    def key_manager(self) -> GeminiKeyManager:
+        return self._key_manager
 
     def generate(
         self,
@@ -145,24 +152,11 @@ class GeminiLLMClient:
             config_kwargs["tools"] = _build_gemini_tools(tools)
         config = genai_types.GenerateContentConfig(**config_kwargs)
 
-        last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = self._client.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=config,
-                )
-                return self._parse_response(response)
-            except Exception as exc:
-                last_exc = exc
-                if attempt >= self._max_retries or not _is_transient_error(exc):
-                    raise
-                sleep_s = _extract_retry_delay_seconds(exc, attempt)
-                logger.warning("Transient Gemini error (attempt %d): %s; retrying in %.1fs", attempt + 1, exc, sleep_s)
-                time.sleep(sleep_s)
-        assert last_exc is not None
-        raise last_exc
+        response = self._key_manager.generate_content(
+            contents=contents,
+            config=config,
+        )
+        return self._parse_response(response)
 
     @staticmethod
     def _parse_response(response: Any) -> ModelTurn:

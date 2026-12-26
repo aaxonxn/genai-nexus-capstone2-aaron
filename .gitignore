@@ -1,4 +1,6 @@
 .env
+.gemini_key_state.json
+.gemini_key_state.json.lock
 .venv/
 data/
 traces/
