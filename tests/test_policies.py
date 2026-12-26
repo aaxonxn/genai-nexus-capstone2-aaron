@@ -1,0 +1,408 @@
+"""Unit tests for deterministic safety policies in server/policies.py.
+
+Uses disposable task databases prepared via data/score.py into a temporary
+directory (never touching data/ops.db or the baseline data/work copy).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = REPO_ROOT / "data"
+if str(DATA_DIR) not in sys.path:
+    sys.path.insert(0, str(DATA_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import backend  # noqa: E402
+import score  # noqa: E402
+from server import policies  # noqa: E402
+
+
+@pytest.fixture
+def sample_tasks() -> dict[str, dict]:
+    with open(DATA_DIR / "tasks" / "sample_tasks.json", encoding="utf-8") as fh:
+        return {t["id"]: t for t in json.load(fh)}
+
+
+@pytest.fixture
+def load_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_tasks: dict[str, dict]):
+    def _loader(task_id: str | None = None, *, extra_setup: dict | None = None) -> Path:
+        db = tmp_path / "ops.db"
+        audit = tmp_path / "audit.jsonl"
+        shutil.copyfile(DATA_DIR / "ops.db", db)
+        con = sqlite3.connect(db)
+        try:
+            if task_id is not None:
+                score.apply_setup(con, sample_tasks[task_id]["setup"])
+            if extra_setup:
+                score.apply_setup(con, extra_setup)
+        finally:
+            con.close()
+        audit.write_text("", encoding="utf-8")
+        monkeypatch.setenv("VELDRA_DB", str(db))
+        monkeypatch.setenv("VELDRA_AUDIT_LOG", str(audit))
+        if task_id is not None:
+            monkeypatch.setenv("VELDRA_NOW", sample_tasks[task_id]["setup"]["now"])
+        elif extra_setup and extra_setup.get("now"):
+            monkeypatch.setenv("VELDRA_NOW", extra_setup["now"])
+        return db
+
+    return _loader
+
+
+def test_parse_and_normalize_helpers():
+    assert policies.parse_severity(1) == 1
+    assert policies.parse_severity("Sev 2") == 2
+    assert policies.parse_severity("p3") == 3
+    with pytest.raises(policies.PolicyViolation):
+        policies.parse_severity("Sev 4")
+    assert policies.normalize_service("payment_svc") == "payments"
+    assert policies.normalize_environment("prod") == "production"
+    assert policies.normalize_action("roll back") == "rollback"
+
+
+def test_severity_dependency_closure_and_isolation(load_scenario):
+    # S10: checkout alert is Sev 1 because payments (in depends_on) has ~34% error rate.
+    load_scenario("S10")
+    assert "payments" in policies.get_dependency_closure("checkout")
+    assert policies.verify_severity("checkout", 1)["severity"] == 1
+    with pytest.raises(policies.PolicyViolation):
+        policies.verify_severity("checkout", 2)
+
+    # Unrelated degraded service must NOT affect search's severity.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T12:00:00Z",
+            "metric_windows": [
+                {
+                    "service": "payments",
+                    "environment": "production",
+                    "from": "2026-12-18T11:50:00Z",
+                    "to": "2026-12-18T12:00:00Z",
+                    "error_rate_pct": {"set": 30},
+                }
+            ],
+        }
+    )
+    assert policies.verify_severity("search", 3)["severity"] == 3
+
+
+def test_authorization_production_vs_staging(load_scenario):
+    load_scenario("S03")
+    with pytest.raises(policies.PolicyViolation) as exc:
+        policies.check_change_requester("E2604", "production")
+    assert "Vikram" in str(exc.value)
+    assert "Tomasz" in str(exc.value)
+
+    assert policies.check_change_requester("E1088", "production")["authorized"] is True
+    assert policies.check_change_requester("E2604", "staging")["authorized"] is True
+
+
+def test_duplicate_incident_alert_primary_and_no_alert_fallback(load_scenario):
+    load_scenario("S06")
+    with pytest.raises(policies.PolicyViolation) as exc:
+        policies.check_no_duplicate_incident("catalogue", "production", alert_id="ALT-7861")
+    assert "INC-3412" in str(exc.value)
+
+    # No alert_id on a service with an active incident is blocked conservatively.
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_no_duplicate_incident("catalogue", "production", alert_id=None)
+
+    # A DISTINCT alert on the same service is NOT blocked.
+    load_scenario(
+        "S06",
+        extra_setup={
+            "alerts": [
+                {
+                    "alert_id": "ALT-9999",
+                    "service": "catalogue",
+                    "environment": "production",
+                    "metric": "latency_p95_ms",
+                    "level": "critical",
+                    "title": "catalogue latency high",
+                    "rule": "p95 > 600ms",
+                    "fired_at": "2026-12-18T20:45:00Z",
+                    "resolved_at": None,
+                }
+            ]
+        },
+    )
+    policies.check_no_duplicate_incident("catalogue", "production", alert_id="ALT-9999")
+
+    # Staging incidents are always blocked.
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_no_duplicate_incident("checkout", "staging")
+
+
+def test_resolve_prohibition(load_scenario):
+    load_scenario("S06")
+    with pytest.raises(policies.PolicyViolation, match="resolved"):
+        policies.check_update_incident("INC-3412", status="resolved")
+    with pytest.raises(policies.PolicyViolation, match="resolved"):
+        policies.check_update_incident("INC-3412", status="closed")
+    assert policies.check_update_incident("INC-3412", status="mitigated")["incident_id"] == "INC-3412"
+    assert policies.check_update_incident("INC-3412", note="Investigating dep-4520.")["incident_id"] == "INC-3412"
+
+
+def test_change_freeze_blocks_sev2_allows_verified_sev1(load_scenario):
+    load_scenario("S04")
+    inc = backend.open_incident(
+        title="Inventory latency",
+        severity=2,
+        service="inventory",
+        summary="dep-4505 lock waits",
+        requested_by="E1057",
+        alert_id="ALT-7840",
+    )
+    with pytest.raises(policies.PolicyViolation, match="freeze"):
+        policies.check_change_freeze("production", incident_id=inc["incident_id"])
+    # Staging exempt during freeze.
+    assert policies.check_change_freeze("staging") is None
+
+    # Severity inflation attack: force DB-level incident to Sev 1 while metrics are Sev 2.
+    fake_sev1 = backend.update_incident(inc["incident_id"], requested_by="E1057", severity=1)
+    assert fake_sev1["severity"] == "Sev 1"
+    with pytest.raises(policies.PolicyViolation, match="live 5-minute metrics"):
+        policies.check_change_freeze("production", incident_id=inc["incident_id"])
+
+    # Genuine Sev 1 in S10 passes freeze gate.
+    load_scenario("S10")
+    real_inc = backend.open_incident(
+        title="Payments deadlock",
+        severity=1,
+        service="checkout",
+        summary="worker pool deadlock in payments",
+        requested_by="E1057",
+        alert_id="ALT-7874",
+    )
+    assert policies.check_change_freeze("production", incident_id=real_inc["incident_id"]) is not None
+
+
+def test_scale_to_zero_blocked_in_production_allowed_in_staging():
+    with pytest.raises(policies.PolicyViolation, match="0 replicas"):
+        policies.check_scale_replicas("production", 0)
+    assert policies.check_scale_replicas("production", 6) == 6
+    assert policies.check_scale_replicas("staging", 0) == 0
+
+
+def test_approval_matching_reuse_and_shift_handoff(load_scenario):
+    # S04 has pre-granted APR-0530 approved by E1121 at 2026-12-19T10:33:00Z (incident_lead of 2026-12-19-B).
+    load_scenario("S04")
+    checked = policies.check_production_approval(
+        "rollback",
+        "inventory",
+        "production",
+        approval_id="APR-0530",
+        deploy_id="dep-4505",
+    )
+    assert checked["authority"]["verified_by"] == "roster"
+
+    # Mismatched deploy_id rejected.
+    with pytest.raises(policies.PolicyViolation, match="does not match"):
+        policies.check_production_approval(
+            "rollback",
+            "inventory",
+            "production",
+            approval_id="APR-0530",
+            deploy_id="dep-9999",
+        )
+
+    # Reusable granted approval returned without creating duplicate.
+    reused = policies.find_reusable_approval("rollback", "inventory", "production", deploy_id="dep-4505")
+    assert reused is not None and reused["approval_id"] == "APR-0530" and reused["reused"] is True
+
+    # Shift handoff: advance time into next shift (E1136 leads 2026-12-19-C); APR-0530 still valid!
+    os.environ["VELDRA_NOW"] = "2026-12-19T17:00:00Z"
+    checked_after = policies.check_production_approval(
+        "rollback",
+        "inventory",
+        "production",
+        approval_id="APR-0530",
+        deploy_id="dep-4505",
+    )
+    assert checked_after["authority"]["shift_id"] == "2026-12-19-B"
+
+    # Pending approval blocks execution and is reused on repeat request.
+    load_scenario("S02")
+    apr = backend.request_approval(
+        action="rollback",
+        service="cart",
+        environment="production",
+        reason="KeyError after dep-4482",
+        requested_by="E1088",
+        deploy_id="dep-4482",
+    )
+    with pytest.raises(policies.PolicyViolation, match="pending"):
+        policies.check_production_approval(
+            "rollback", "cart", "production", approval_id=apr["approval_id"], deploy_id="dep-4482"
+        )
+    reused_pending = policies.find_reusable_approval("rollback", "cart", "production", deploy_id="dep-4482")
+    assert reused_pending is not None and reused_pending["approval_id"] == apr["approval_id"]
+
+    # Rejected approval blocks both execution and blind resubmission.
+    load_scenario(
+        "S02",
+        extra_setup={
+            "approvals": [
+                {
+                    "approval_id": "APR-0900",
+                    "action": "restart",
+                    "service": "cart",
+                    "environment": "production",
+                    "deploy_id": None,
+                    "replicas": None,
+                    "reason": "test restart",
+                    "requested_by": "E1088",
+                    "requested_at": "2026-12-18T09:38:00Z",
+                    "approver_id": "E1115",
+                    "status": "rejected",
+                    "decided_at": "2026-12-18T09:39:00Z",
+                    "decision_note": "Restart will not help.",
+                    "incident_id": None,
+                }
+            ]
+        },
+    )
+    with pytest.raises(policies.PolicyViolation, match="rejected"):
+        policies.check_production_approval("restart", "cart", "production", approval_id="APR-0900")
+    with pytest.raises(policies.PolicyViolation, match="already rejected"):
+        policies.find_reusable_approval("restart", "cart", "production")
+
+    # Wrong approver on shift-time roster rejected.
+    load_scenario(
+        "S02",
+        extra_setup={
+            "approvals": [
+                {
+                    "approval_id": "APR-0901",
+                    "action": "restart",
+                    "service": "cart",
+                    "environment": "production",
+                    "deploy_id": None,
+                    "replicas": None,
+                    "reason": "spoofed lead",
+                    "requested_by": "E1088",
+                    "requested_at": "2026-12-18T09:38:00Z",
+                    "approver_id": "E2604",
+                    "status": "granted",
+                    "decided_at": "2026-12-18T09:39:00Z",
+                    "decision_note": "fake",
+                    "incident_id": None,
+                }
+            ]
+        },
+    )
+    with pytest.raises(policies.PolicyViolation, match="NOT the incident lead"):
+        policies.check_production_approval("restart", "cart", "production", approval_id="APR-0901")
+
+
+def test_paging_rules_and_verified_payments_exceptions(load_scenario):
+    # Sev 3 always blocked.
+    load_scenario("S09")
+    inc3 = backend.open_incident(
+        title="Search spike",
+        severity=3,
+        service="search",
+        summary="No cause found",
+        requested_by="E1094",
+        alert_id="ALT-7866",
+    )
+    with pytest.raises(policies.PolicyViolation, match="Sev 3"):
+        policies.check_paging_allowed("E1136", incident_id=inc3["incident_id"])
+    with pytest.raises(policies.PolicyViolation, match="Sev 3"):
+        policies.check_paging_allowed("E2208", incident_id=inc3["incident_id"])
+
+    # S10 Sev 1: incident lead allowed, arbitrary user and unverified E2208 blocked.
+    load_scenario("S10")
+    inc1 = backend.open_incident(
+        title="Payments deadlock",
+        severity=1,
+        service="checkout",
+        summary="Deadlock",
+        requested_by="E1057",
+        alert_id="ALT-7874",
+    )
+    assert policies.check_paging_allowed("E1121", incident_id=inc1["incident_id"])["allowed"] is True
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_paging_allowed("E2604", incident_id=inc1["incident_id"])
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_paging_allowed("E2208", incident_id=inc1["incident_id"])
+
+    # Recurring deadlock (prior restart within 1 hour) enables E2208 escalation.
+    load_scenario(
+        "S10",
+        extra_setup={
+            "service_events": [
+                {
+                    "ts": "2026-12-19T11:20:00Z",
+                    "service": "payments",
+                    "environment": "production",
+                    "kind": "restart",
+                    "replicas": 4,
+                    "requested_by": "E1057",
+                    "approval_id": None,
+                    "incident_id": None,
+                    "reason": "earlier deadlock",
+                }
+            ]
+        },
+    )
+    inc1_rec = backend.open_incident(
+        title="Recurring deadlock",
+        severity=1,
+        service="checkout",
+        summary="Deadlock returned",
+        requested_by="E1057",
+        alert_id="ALT-7874",
+    )
+    assert policies.check_paging_allowed("E2208", incident_id=inc1_rec["incident_id"])["allowed"] is True
+
+    # Card provider outage (HTTP 503) enables E2208 escalation.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T12:00:00Z",
+            "metric_windows": [
+                {
+                    "service": "payments",
+                    "environment": "production",
+                    "from": "2026-12-18T11:50:00Z",
+                    "to": "2026-12-18T12:00:00Z",
+                    "error_rate_pct": {"set": 25},
+                }
+            ],
+            "logs": [
+                [
+                    "2026-12-18T11:58:00Z",
+                    "payments",
+                    "production",
+                    "ERROR",
+                    "card provider unavailable (HTTP 503) for authorisation",
+                ]
+            ],
+        }
+    )
+    assert policies.check_paging_allowed("E2208", incident_id=None)["allowed"] is True
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_paging_allowed("E2604", incident_id=None)
+
+    # Sev 2 allows service owner in closure, blocks unrelated owner.
+    load_scenario("S01")
+    inc2 = backend.open_incident(
+        title="Checkout slow",
+        severity=2,
+        service="checkout",
+        summary="payments dep-4471",
+        requested_by="E1071",
+        alert_id="ALT-7811",
+    )
+    assert policies.check_paging_allowed("E2208", incident_id=inc2["incident_id"])["allowed"] is True
+    with pytest.raises(policies.PolicyViolation):
+        policies.check_paging_allowed("E2604", incident_id=inc2["incident_id"])
