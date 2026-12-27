@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Pytest (Python 3.12)
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest (offline, no Gemini API key required)
+        run: |
+          if [ -f data/backend.py ] && [ -f data/ops.db ] && [ -f data/score.py ]; then
+            echo "Official data/ pack detected; running full pytest suite."
+            python -m pytest -q
+          else
+            echo "::notice title=Partial CI run (gitignored data/ absent)::The official Veldra ops pack under data/ is intentionally gitignored and excluded from this public repository. Running the 37 standalone unit tests that do not require data/; the remaining 109 data/-backed integration/policy tests are run locally."
+            python -m pytest -q \
+              tests/test_chat_cli.py \
+              tests/test_run_tasks.py \
+              tests/test_tracing.py \
+              tests/test_ui_rich.py \
+              tests/test_gemini_key_manager.py \
+              tests/test_audit_view.py \
+              -k "not test_original_backend_audit_command_still_works and not test_history_tools_preserved_and_no_duplicate_mutating_tool_call and not test_all_projects_unavailable_after_mutating_tool_call_no_replay"
+          fi
