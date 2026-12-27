@@ -92,6 +92,7 @@ class TraceWriter:
         unfulfilled_obligations: list[str] | None = None,
         unverified_action_claims: list[str] | None = None,
         action_summary: dict[str, Any] | None = None,
+        evidence_report: dict[str, Any] | None = None,
     ) -> bool:
         """Append one conversation turn record. Returns False if writing fails."""
         record = {
@@ -125,6 +126,7 @@ class TraceWriter:
                 _redact_text(str(item)) for item in (unverified_action_claims or [])
             ],
             "action_summary": _redact(action_summary) if action_summary is not None else None,
+            "evidence_report": _redact(evidence_report) if evidence_report is not None else None,
         }
         try:
             self.traces_dir.mkdir(parents=True, exist_ok=True)

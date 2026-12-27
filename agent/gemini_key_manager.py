@@ -1165,6 +1165,83 @@ class GeminiKeyManager:
                         break
                     raise last_exc from None
 
+    def probe_all_projects(self, *, max_output_tokens: int = 16) -> dict[str, Any]:
+        """Perform one minimal harmless generation probe per configured project.
+
+        Updates persistent state atomically from live provider responses (never prints
+        or returns API keys or raw fingerprints) so stale cached cooldowns are refreshed.
+        """
+        results: list[dict[str, Any]] = []
+        for proj in self.projects:
+            client = self._get_client(proj)
+            t0 = time.perf_counter()
+            try:
+                resp = client.models.generate_content(
+                    model=self.model_name,
+                    contents="Say READY",
+                    config=genai_types.GenerateContentConfig(
+                        max_output_tokens=max_output_tokens,
+                        temperature=0.0,
+                    ),
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                self._record_success(proj, _utc_now(self._now_fn))
+                text_ok = bool((getattr(resp, "text", None) or "").strip())
+                results.append(
+                    {
+                        "slot_id": proj.slot_id,
+                        "status": "available",
+                        "eligible": True,
+                        "latency_ms": latency_ms,
+                        "text_returned": text_ok,
+                        "retry_after": None,
+                        "retry_after_source": None,
+                    }
+                )
+            except Exception as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                event_at = _utc_now(self._now_fn)
+                classified = classify_gemini_error(exc)
+                if classified.category == ErrorCategory.DAILY_QUOTA_EXHAUSTED:
+                    cooldown = (
+                        classified.retry_after_seconds
+                        if classified.retry_after_seconds is not None
+                        else self._estimated_daily_cooldown_s
+                    )
+                    src = "provider_confirmed" if classified.retry_after_seconds is not None else "estimated_fallback"
+                    self._record_failure(
+                        proj,
+                        classified,
+                        event_at,
+                        mark_status="daily_quota_exhausted",
+                        cooldown_seconds=cooldown,
+                        cooldown_source=src,
+                    )
+                elif classified.category == ErrorCategory.INVALID_CREDENTIALS:
+                    self._record_failure(
+                        proj,
+                        classified,
+                        event_at,
+                        mark_status="invalid_credentials",
+                    )
+                else:
+                    self._record_failure(proj, classified, event_at)
+                results.append(
+                    {
+                        "slot_id": proj.slot_id,
+                        "status": classified.category.value,
+                        "eligible": False,
+                        "latency_ms": latency_ms,
+                        "text_returned": False,
+                        "http_status": classified.status_code,
+                        "retry_after_source": classified.retry_after_source,
+                    }
+                )
+        status = self.get_status()
+        for p in status.get("projects", []):
+            p.pop("key_fingerprint", None)
+        return {"probed": results, "summary": status}
+
     def get_status(self) -> dict[str, Any]:
         """Return a safe, credential-free status snapshot."""
         snapshot: dict[str, Any] = {}

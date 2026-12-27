@@ -1,13 +1,14 @@
-"""Typed MCP tool wrappers for Veldra's 27 public operations backend functions.
+"""Typed MCP tool wrappers for Veldra's operations backend functions.
 
-Separates 19 read-only tools from 8 policy-guarded mutating tools. Wraps
-untrusted operational text (logs, alert titles/rules, deployment summaries,
-incident summaries/notes, approval decision notes) with explicit data-only
-warnings per Severity Policy §8.
+Separates 20 read-only tools (19 backend + 1 read-only audit change-history
+summary) from 8 policy-guarded mutating tools. Wraps untrusted operational text
+(logs, alert titles/rules, deployment summaries, incident summaries/notes,
+approval decision notes) with explicit data-only warnings per Severity Policy §8.
 """
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -184,7 +185,7 @@ def _coverage_window(
 
 
 def register_tools(mcp: FastMCP) -> None:
-    """Register all 19 read-only tools and 8 policy-guarded mutating tools."""
+    """Register all 20 read-only tools and 8 policy-guarded mutating tools."""
 
     # =======================================================================
     # Read-only tools (19)
@@ -878,3 +879,95 @@ def register_tools(mcp: FastMCP) -> None:
             incident_id=incident_id,
             reason=reason,
         )
+
+    @mcp.tool(
+        name="get_change_history",
+        title="Get Change Execution History",
+        description=(
+            "Read-only summary of recorded production/staging change executions "
+            "(rollback_deployment, restart_service, scale_service) from the audit log, "
+            "unbounded by get_service's 5-event recent_events cap. Filters by service, "
+            "environment, approval_id, and action. Never returns raw credentials or notes."
+        ),
+        annotations=READ_ONLY_ANNOTATIONS,
+    )
+    def get_change_history(
+        service: Service | None = None,
+        environment: Environment | None = None,
+        approval_id: str | None = None,
+        action: ChangeAction | None = None,
+        limit: Annotated[int, Field(ge=1, le=200)] = 50,
+    ) -> dict[str, Any]:
+        """Return bounded, redacted change-execution history from `backend.audit_path()`."""
+        norm_svc = policies.normalize_service(service) if service else None
+        norm_env = policies.normalize_environment(environment) if environment else None
+        norm_apr = approval_id.strip().upper() if approval_id else None
+        norm_act = policies.normalize_action(action) if action else None
+
+        fn_to_action = {
+            "rollback_deployment": "rollback",
+            "restart_service": "restart",
+            "scale_service": "scale",
+        }
+        audit_file = Path(backend.audit_path())
+        if not audit_file.exists():
+            return {"count": 0, "entries": [], "malformed_lines_skipped": 0, "audit_available": False}
+
+        matched: list[dict[str, Any]] = []
+        malformed = 0
+        try:
+            raw_lines = audit_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return {"count": 0, "entries": [], "malformed_lines_skipped": 0, "audit_available": False}
+
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                malformed += 1
+                continue
+            if not isinstance(row, dict) or row.get("kind") != "change":
+                continue
+            fn_name = str(row.get("function") or "")
+            mapped_action = fn_to_action.get(fn_name)
+            if not mapped_action:
+                continue
+            args = row.get("args") if isinstance(row.get("args"), dict) else {}
+            res = row.get("result") if isinstance(row.get("result"), dict) else {}
+            row_svc = str(args.get("service") or res.get("service") or "").lower()
+            row_env = str(args.get("environment") or res.get("environment") or "").lower()
+            row_apr = str(args.get("approval_id") or res.get("approval_id") or "").upper() or None
+            if norm_svc and row_svc != norm_svc:
+                continue
+            if norm_env and row_env != norm_env:
+                continue
+            if norm_apr and row_apr != norm_apr:
+                continue
+            if norm_act and mapped_action != norm_act:
+                continue
+            matched.append(
+                {
+                    "seq": row.get("seq"),
+                    "action": mapped_action,
+                    "ok": bool(row.get("ok")),
+                    "ts": res.get("done_at") or res.get("finished_at") or row.get("now"),
+                    "wall_time": row.get("wall_time"),
+                    "service": row_svc or None,
+                    "environment": row_env or None,
+                    "approval_id": row_apr,
+                    "incident_id": args.get("incident_id") or res.get("incident_id"),
+                    "requested_by": args.get("requested_by") or res.get("requested_by"),
+                    "deploy_id": args.get("deploy_id") or res.get("deploy_id"),
+                    "replicas": args.get("replicas") if args.get("replicas") is not None else res.get("replicas"),
+                }
+            )
+
+        matched = matched[-limit:]
+        return {
+            "count": len(matched),
+            "entries": matched,
+            "malformed_lines_skipped": malformed,
+            "audit_available": True,
+        }

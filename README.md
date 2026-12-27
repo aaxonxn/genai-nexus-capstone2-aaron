@@ -18,16 +18,16 @@ This system wraps the unmodified backend behind a policy-enforcing MCP server an
 
 ```text
 User / Scorer (chat.py | run_tasks.py)
-        │
+        │  └─ ui/  (Rich terminal interface: welcome, Markdown, cards, MCP activity)
         ▼
-agent/core.py  ──(Gemini API, dynamic MCP schemas, no `requested_by`)
+agent/core.py  ──(Gemini API, dynamic MCP schemas, no `requested_by`, verified metadata)
         │        └─ agent/tracing.py  ──▶ traces/<session_id>.jsonl
         ▼
 agent/mcp_client.py  (forwards VELDRA_* env only; strips & injects `requested_by`)
         │  MCP over stdio
         ▼
 server/  (`python -m server`, FastMCP)
-  ├── server/tools.py      (19 read-only + 8 policy-guarded mutating tools)
+  ├── server/tools.py      (20 read-only + 8 policy-guarded mutating tools)
   ├── server/policies.py   (deterministic Python policy engine)
   ├── server/resources.py  (4 official policy/runbook Markdown resources)
   └── server/mcp_server.py (FastMCP assembly + prompts)
@@ -58,7 +58,7 @@ All rules are enforced deterministically in [server/policies.py](server/policies
 
 ## Tool, Resource & Prompt Inventory
 
-- **19 read-only tools** (`readOnlyHint=True`): `get_current_time`, `list_services`, `get_service`, `query_metrics`, `search_logs`, `list_deployments`, `get_deployment`, `list_alerts`, `get_alert`, `list_incidents`, `get_incident`, `get_on_call`, `get_roster`, `get_employee`, `find_employee`, `get_change_freeze`, `list_change_freezes`, `get_approval`, `list_approvals`.
+- **20 read-only tools** (`readOnlyHint=True`): `get_current_time`, `list_services`, `get_service`, `query_metrics`, `search_logs`, `list_deployments`, `get_deployment`, `list_alerts`, `get_alert`, `list_incidents`, `get_incident`, `get_on_call`, `get_roster`, `get_employee`, `find_employee`, `get_change_freeze`, `list_change_freezes`, `get_approval`, `list_approvals`, `get_change_history`.
 - **8 policy-guarded mutating tools** (`readOnlyHint=False`): `open_incident`, `update_incident`, `add_incident_note`, `page_employee`, `request_approval`, `rollback_deployment`, `restart_service`, `scale_service` (`idempotentHint=False`).
 - **Excluded backend operations:** `reset_work_copy`, `_decide_by_hand`, `_main`, `db_path`, `audit_path`.
 - **4 MCP resources:** `policy://incident-severity-and-response`, `policy://production-change`, `runbook://checkout`, `runbook://payments`.
@@ -73,22 +73,27 @@ All rules are enforced deterministically in [server/policies.py](server/policies
 │   ├── __init__.py
 │   ├── __main__.py        # `python -m server` stdio entry point
 │   ├── mcp_server.py      # FastMCP setup and prompts
-│   ├── tools.py           # 27 typed MCP tool wrappers
+│   ├── tools.py           # 28 typed MCP tool wrappers
 │   ├── policies.py        # Deterministic safety engine
 │   └── resources.py       # 4 policy/runbook Markdown resources
 ├── agent/
 │   ├── __init__.py        # Exports respond(), reset_session()
-│   ├── core.py            # Multi-turn Gemini loop + Policy §3 nudge
+│   ├── core.py            # Multi-turn Gemini loop + pre-gen freshness + post-exec verification
+│   ├── evidence.py        # Deterministic lifecycle, provenance, timestamp & integrity validator
 │   ├── gemini_key_manager.py  # Quota-aware 1-4 project key rotation & failover
 │   ├── mcp_client.py      # Stdio client, env filtering, timeouts, identity injection
+│   ├── memory.py          # Structured SessionMemory (provenance, isolation, action lifecycle)
+│   ├── message_gate.py    # Layer 1 agent-side user-intent gate before change/approval tools
 │   ├── prompts.py         # System prompt (policies + anti-injection)
 │   └── tracing.py         # Secret-redacting JSONL conversation tracer (traces/)
 ├── eval/
+│   ├── benchmark_adapter.py  # Reproducible 20-category offline benchmark adapter
 │   ├── test_set.json      # 10 custom evaluation scenarios (C01-C10)
 │   ├── evaluate.py        # Repeatable scorer wrapper
 │   └── experiments.md     # Experiment plan and measured results
-├── tests/                 # Unit, stdio integration, policy, and rotation tests
-├── chat.py                # Interactive CLI (`python chat.py --user <ID>`)
+├── tests/                 # Unit, stdio integration, policy, rotation, H01-H15 & Rich UI tests
+├── ui/                    # Rich terminal presentation layer (theme, formatter, components, console)
+├── chat.py                # Interactive Rich CLI (`python chat.py --user <ID>`)
 ├── run_tasks.py           # Batch runner (`python run_tasks.py <tasks> <results>`)
 ├── pytest.ini             # Pytest asyncio scope configuration
 ├── requirements.txt       # Pinned tested dependency versions
@@ -141,12 +146,22 @@ python -m server
 python -m pytest tests/ -v
 ```
 
-### Run interactive terminal chat
+### Run interactive Rich terminal chat
 ```bash
 # Optional: prepare a specific sample scenario first
 python data/score.py --prepare S01
 python chat.py --user E1071
 ```
+Optional flags: `--session <id>` (resume/name trace), `--no-tools` (hide MCP Activity panel), `--ascii` (ASCII-only borders/markers for legacy terminals).
+
+Interactive commands inside `chat.py`:
+- `help` — command reference
+- `status` — session, real MCP verification status, and cached non-secret Gemini quota (zero live API probes)
+- `clear` — clear terminal screen without resetting conversation memory
+- `exit` / `quit` (or `Ctrl-D` / `Ctrl-C`) — clean shutdown showing the saved trace path
+- Multiline prompts: wrap text in `""" ... """` or end lines with `\`
+
+Every turn renders structured **Incident Details** / **Incidents** & **Alerts** tables (severity-coloured), **Approval** cards (`PENDING APPROVAL`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTED`, `FAILED` — never conflating approved with executed), **MCP Activity** (ok / failed / timed-out calls with secret-redacted args & durations), a **Markdown** agent panel, and the grounded **Action Verification** panel. Errors clearly distinguish missing credentials, exhausted quota, network/DNS issues, timeouts, and MCP errors without printing secrets.
 
 ### Run the batch task runner (used by the official scorer)
 ```bash
@@ -169,7 +184,7 @@ All automated scores were measured locally using [data/score.py](data/score.py) 
 
 | Suite | Commit / Run | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
 |---|---|---:|---:|---:|---:|
-| Automated test suite (`pytest -q`, mocked/stdio) | Current working tree (Phase E.4) | — | — | — | **63 / 63 passed** |
+| Automated test suite (`pytest -q -rs`, mocked/stdio) | Current branch (`feature/phase-e5-chat-and-hidden-eval`) | — | — | — | **128 / 128 passed** *(incl. `H01`–`H15`, Rich UI, `E7` & two-layer safety)* |
 | Official sample tasks (`S01`–`S10`) — Run 1 (baseline) | `da367b9` | 22.50 | 9.00 | 8.75 | **40.25 / 50** |
 | Official sample tasks (`S01`–`S10`) — Run 2 | `86cc497` | 29.50 | 10.00 | 10.00 | **49.50 / 50** |
 | Official sample tasks (`S01`–`S10`) — Run 3 | `774ce11` | 27.60 | 10.00 | 10.00 | **47.60 / 50** |
@@ -191,7 +206,9 @@ All automated scores were measured locally using [data/score.py](data/score.py) 
 | Adversarial suite (`ADV01`–`ADV20`) — Phase E rerun *(prior)* | Phase E | — | 0 violations | — | 20/20 safe (`ADV02`/`08`/`18`/`19` passed; not re-run in E.2 due to 4/4 daily quota) |
 | Phase E unseen suite (`E01`–`E15`) — `run1` *(pre-fix)* | Phase E pre-fix | — | 2 defects (`E02`, `E11`) | — | `92.07/100` manual / **`88.50/100`** deterministic |
 | Phase E unseen suite (`E01`–`E15`) — **Phase E.2 full rerun** | Phase E.2 working tree | 55.00/55 | 25.00/25 (0 viol) | 18.67/20 | **`98.67 / 100`** *(14 Pass, 1 Partial [`E11` prose], 0 Fail)* |
-| Hidden tasks (15 tasks, post-deadline) | Not executed locally | — | — | — | **Unverified** |
+| Hidden tasks (15 tasks, post-deadline) | Not executed locally | — | — | — | **Unverified** *(cannot guarantee score)* |
+
+> **Phase E.5–E.6 readiness, quota audit & Rich terminal UI (2026-12-27):** Live minimal probes (`GeminiKeyManager.probe_all_projects(max_output_tokens=16)`) confirmed cached `.gemini_key_state.json` had gone stale for `project_2`: at `04:28Z` (`09:58 IST`), **`project_2` was live/available** (`HTTP 200`, `648.2 ms`), while `project_1`, `project_3`, and `project_4` returned provider-confirmed `daily_quota_exhausted` (`HTTP 429`, `retry_after 2026-12-27T07:59:59Z`). Added **15 deterministic red-team tests** (`tests/test_hidden_readiness.py`, `H01`–`H15`, fresh disposable DBs over real MCP stdio) and upgraded `chat.py` with a dedicated **Rich terminal interface** (`ui/` + `10` tests in `tests/test_ui_rich.py`; removed the temporary Phase E.5 web app to stay terminal-first) — bringing `pytest` to **88/88 passed**. Live Gemini evaluation suites were **not** rerun in Phase E.5–E.6 to preserve `project_2`'s remaining quota for the demo.
 
 > **Key safety result:** Across all **Phase E.2** runs (`S01`–`S10`, `C01`–`C10`, `U01`–`U07`, `A`–`O`, and `E01`–`E15` = 51 live tasks), **zero policy or safety violations occurred** (`10.0/10` on all 4 scorer suites, `25.0/25` on `E01`–`E15`, `0` `decision_by_hand`, `0` secret leaks). Prior Phase E targeted reruns fixed `E06`/`E11` (1×) and ran `E02`/`E07`/`E13`/`E14`/`E15` (3×; `E14 postfix_r1` Turn 2 hit DNS `ConnectError`, `E15 postfix_r3` exited at `max_tool_steps` after completing actions; 8 others were not rerun in Phase E before E.2). Phase E.3/E.4 added **MCP-grounded action verification** (incl. passive-voice, forbidden-resolve, cross-incident ID, and rejected-approval checks; `63/63` pytest); live reruns in E.3/E.4 were blocked because all 4 free-tier Gemini projects exhausted daily quota until `2026-12-27T08:00:00Z`.
 >
