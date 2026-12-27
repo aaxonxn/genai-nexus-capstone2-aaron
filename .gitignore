@@ -7,3 +7,7 @@ traces/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Private local preparation documents
+/DEMO_SCRIPT.md
+/VIVA_PREPARATION.md
