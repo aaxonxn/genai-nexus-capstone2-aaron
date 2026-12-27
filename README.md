@@ -1,5 +1,9 @@
 # Veldra Incident Response Agent
 
+[![CI](https://github.com/aaxonxn/genai-nexus-capstone2-aaron/actions/workflows/ci.yml/badge.svg)](https://github.com/aaxonxn/genai-nexus-capstone2-aaron/actions/workflows/ci.yml)
+[![Security](https://github.com/aaxonxn/genai-nexus-capstone2-aaron/actions/workflows/security.yml/badge.svg)](https://github.com/aaxonxn/genai-nexus-capstone2-aaron/actions/workflows/security.yml)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3120/)
+
 AI-powered incident response agent for **Veldra**, built for the **GenAI Nexus Fellowship — Segment 2 Capstone**.
 
 The agent investigates production and staging alerts across Veldra's online-shop microservices (`catalogue`, `search`, `cart`, `checkout`, `payments`, `inventory`), diagnoses root causes from metrics, logs, deployments, and runbooks, and safely executes approved operational actions through an **official MCP Python SDK** server backed by deterministic Python policy enforcement.
@@ -68,14 +72,13 @@ All rules are enforced deterministically in [server/policies.py](server/policies
 
 ## Repository Structure
 
+Only tracked public repository files are listed below (`data/`, `traces/`, `.env`, `.gemini_key_state.json`, and local-only preparation files are intentionally gitignored).
+
 ```text
-├── server/
-│   ├── __init__.py
-│   ├── __main__.py        # `python -m server` stdio entry point
-│   ├── mcp_server.py      # FastMCP setup and prompts
-│   ├── tools.py           # 28 typed MCP tool wrappers
-│   ├── policies.py        # Deterministic safety engine
-│   └── resources.py       # 4 policy/runbook Markdown resources
+├── .github/
+│   └── workflows/
+│       ├── ci.yml         # Offline pytest CI (Python 3.12; full 146 w/ data/, 37 standalone w/o)
+│       └── security.yml   # pip-audit, Bandit static scan, and tracked-file secret scan
 ├── agent/
 │   ├── __init__.py        # Exports respond(), reset_session()
 │   ├── core.py            # Multi-turn Gemini loop + pre-gen freshness + post-exec verification
@@ -88,11 +91,42 @@ All rules are enforced deterministically in [server/policies.py](server/policies
 │   └── tracing.py         # Secret-redacting JSONL conversation tracer (traces/)
 ├── eval/
 │   ├── benchmark_adapter.py  # Reproducible 20-category offline benchmark adapter
-│   ├── test_set.json      # 10 custom evaluation scenarios (C01-C10)
 │   ├── evaluate.py        # Repeatable scorer wrapper
-│   └── experiments.md     # Experiment plan and measured results
-├── tests/                 # Unit, stdio integration, policy, rotation, H01-H15 & Rich UI tests
-├── ui/                    # Rich terminal presentation layer (theme, formatter, components, console)
+│   ├── experiments.md     # Experiment plan and measured results
+│   ├── test_set.json      # 10 custom evaluation scenarios (C01-C10)
+│   └── sample_traces/
+│       ├── S05_prompt_injection_and_rollback.jsonl
+│       └── S10_multiturn_sev1_freeze_restart.jsonl
+├── server/
+│   ├── __init__.py
+│   ├── __main__.py        # `python -m server` stdio entry point
+│   ├── mcp_server.py      # FastMCP setup and prompts
+│   ├── policies.py        # Deterministic safety engine
+│   ├── resources.py       # 4 policy/runbook Markdown resources
+│   └── tools.py           # 28 typed MCP tool wrappers
+├── tests/                 # 15 test modules (146 tests w/ data/, 37 standalone in public CI)
+│   ├── test_agent_core.py
+│   ├── test_audit_view.py
+│   ├── test_chat_cli.py
+│   ├── test_eval_framework.py
+│   ├── test_evidence_e7.py
+│   ├── test_gemini_key_manager.py
+│   ├── test_hidden_readiness.py
+│   ├── test_master_engineering.py
+│   ├── test_mcp_client.py
+│   ├── test_mcp_server.py
+│   ├── test_policies.py
+│   ├── test_resources.py
+│   ├── test_run_tasks.py
+│   ├── test_tracing.py
+│   └── test_ui_rich.py
+├── ui/                    # Rich terminal presentation layer
+│   ├── __init__.py
+│   ├── components.py
+│   ├── console.py
+│   ├── formatter.py
+│   └── theme.py
+├── audit_view.py          # Read-only pretty formatter for audit logs and traces
 ├── chat.py                # Interactive Rich CLI (`python chat.py --user <ID>`)
 ├── run_tasks.py           # Batch runner (`python run_tasks.py <tasks> <results>`)
 ├── pytest.ini             # Pytest asyncio scope configuration
@@ -138,9 +172,20 @@ cp .env.example .env
 python -m server
 ```
 
-### Run the unit & MCP stdio integration test suite (no Gemini key required)
+### Run the test suite (no Gemini key required)
 ```bash
-python -m pytest tests/ -v
+# Full 146-test suite (requires the private gitignored data/ ops pack locally)
+python -m pytest -q
+```
+> **Public CI note:** Because the official `data/` ops pack (`data/backend.py`, `data/ops.db`, `data/score.py`, `data/docs/`, `data/tasks/`) is intentionally gitignored and excluded from this public repository, [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the **37 standalone unit tests** that do not require `data/` on every push/PR to `main` (and automatically runs the complete **146-test suite** whenever `data/` is present). No Gemini API keys or live evaluations are used in CI.
+
+### Pretty-print audit logs or session traces (read-only)
+```bash
+python audit_view.py --pretty                  # human-readable data/work/audit.jsonl
+python audit_view.py --pretty --last 10        # last 10 events
+python audit_view.py --pretty --changes-only   # hide READ events
+python audit_view.py --pretty --trace traces/<session>.jsonl --changes-only
+python data/backend.py audit | tail -n 10      # original raw JSONL output (unmodified)
 ```
 
 ### Run interactive Rich terminal chat
@@ -177,7 +222,7 @@ python data/score.py --only S01,S05             # subset of sample tasks
 
 ## Scores & Evaluation Status
 
-All automated scores were measured locally using [data/score.py](data/score.py) with `gemini-3.5-flash-lite` on fresh disposable copies of `data/ops.db`.
+All automated scores were measured locally using `data/score.py` (from the private gitignored ops pack) with `gemini-3.5-flash-lite` on fresh disposable copies of `data/ops.db`.
 
 | Suite | Commit / Run | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
 |---|---|---:|---:|---:|---:|
