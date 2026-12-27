@@ -82,7 +82,7 @@ Total target duration: **4:45 – 5:00** (strictly ≤ 5:00). Uses official scen
 - **Commands (Terminal 1):**
   ```bash
   python data/backend.py audit | tail -n 10
-  tail -n 1 traces/chat-*.jsonl | python -m json.tool | head -n 45
+  tail -n 1 "$(ls -t traces/chat-*.jsonl | head -n 1)" | python -m json.tool | head -n 45
   ```
 - **Show on screen:**
   - `audit.jsonl`: clean `open_incident`, `request_approval`, `rollback_deployment`, `update_incident` rows with **zero `decision_by_hand`** entries and verified `requested_by: E1071`.

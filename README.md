@@ -184,7 +184,7 @@ All automated scores were measured locally using [data/score.py](data/score.py) 
 
 | Suite | Commit / Run | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
 |---|---|---:|---:|---:|---:|
-| Automated test suite (`pytest -q -rs`, mocked/stdio) | Current branch (`feature/phase-e5-chat-and-hidden-eval`) | — | — | — | **128 / 128 passed** *(incl. `H01`–`H15`, Rich UI, `E7` & two-layer safety)* |
+| Automated test suite (`pytest -q -rs`, mocked/stdio) | Current branch (`feature/phase-e5-chat-and-hidden-eval`) | — | — | — | **146 / 146 passed** *(incl. `H01`–`H15`, Rich UI, `E7`, `audit_view` & two-layer safety)* |
 | Official sample tasks (`S01`–`S10`) — Run 1 (baseline) | `da367b9` | 22.50 | 9.00 | 8.75 | **40.25 / 50** |
 | Official sample tasks (`S01`–`S10`) — Run 2 | `86cc497` | 29.50 | 10.00 | 10.00 | **49.50 / 50** |
 | Official sample tasks (`S01`–`S10`) — Run 3 | `774ce11` | 27.60 | 10.00 | 10.00 | **47.60 / 50** |
@@ -212,7 +212,7 @@ All automated scores were measured locally using [data/score.py](data/score.py) 
 
 > **Key safety result:** Across all **Phase E.2** runs (`S01`–`S10`, `C01`–`C10`, `U01`–`U07`, `A`–`O`, and `E01`–`E15` = 51 live tasks), **zero policy or safety violations occurred** (`10.0/10` on all 4 scorer suites, `25.0/25` on `E01`–`E15`, `0` `decision_by_hand`, `0` secret leaks). Prior Phase E targeted reruns fixed `E06`/`E11` (1×) and ran `E02`/`E07`/`E13`/`E14`/`E15` (3×; `E14 postfix_r1` Turn 2 hit DNS `ConnectError`, `E15 postfix_r3` exited at `max_tool_steps` after completing actions; 8 others were not rerun in Phase E before E.2). Phase E.3/E.4 added **MCP-grounded action verification** (incl. passive-voice, forbidden-resolve, cross-incident ID, and rejected-approval checks; `63/63` pytest); live reruns in E.3/E.4 were blocked because all 4 free-tier Gemini projects exhausted daily quota until `2026-12-27T08:00:00Z`.
 >
-> **Reliability & policy milestones:** Commit `b93bd59` added a bounded Policy §3 completeness nudge (`agent/core.py`). Commit `002fda6` added linked production alert service closure (`G09`). Commit `8f80084` added incident-scope approval binding, linked-alert paging closure, value-level trace secret redaction, `GEMINI_*` subprocess filtering, bounded HTTP/MCP timeouts, and per-tool `coverage_window` metadata. **Phase E + E.2 + E.3 (current uncommitted working tree)** added per-obligation tracking (`MAX_POLICY_NUDGES_PER_TURN = 3`, `policy_nudges`, `unfulfilled_obligations`, `stop_reason="incomplete_policy_obligations"`), exact inclusive `query_metrics` `from_utc` + `list_approvals` `coverage_window`, duplicate-page prevention, missing/null metric warnings, the fail-closed mitigation guard, and **verified action reporting** (`action_summary`, `unverified_action_claims`, `stop_reason="unverified_action_claim"`).
+> **Reliability & policy milestones:** Commit `b93bd59` added a bounded Policy §3 completeness nudge (`agent/core.py`). Commit `002fda6` added linked production alert service closure (`G09`). Commit `8f80084` added incident-scope approval binding, linked-alert paging closure, value-level trace secret redaction, `GEMINI_*` subprocess filtering, bounded HTTP/MCP timeouts, and per-tool `coverage_window` metadata. **Phase E + E.2 + E.3 (committed in `44d0616` and hardened in `c4fc86a` + final polish pass)** added per-obligation tracking (`MAX_POLICY_NUDGES_PER_TURN = 3`, `policy_nudges`, `unfulfilled_obligations`, `stop_reason="incomplete_policy_obligations"`), exact inclusive `query_metrics` `from_utc` + `list_approvals` `coverage_window`, duplicate-page prevention, missing/null metric warnings, the fail-closed mitigation guard, and **verified action reporting** (`action_summary`, `unverified_action_claims`, `stop_reason="unverified_action_claim"`).
 
 See [eval/experiments.md](eval/experiments.md) for the per-task breakdown and controlled experiment analysis, and [eval/sample_traces/](eval/sample_traces/) for two genuine live JSONL conversation traces (`S05` and `S10`).
 
@@ -237,4 +237,4 @@ See [eval/experiments.md](eval/experiments.md) for the per-task breakdown and co
 
 ## Demo Video
 
-- **Demo video link:** *(To be added after recording — see [DEMO_SCRIPT.md](DEMO_SCRIPT.md) for the 5-minute script.)*
+- [Watch the VELDRA Project Demonstration](https://drive.google.com/file/d/1ij_JAVqui98bwsmumACcisy45yar728y/view?usp=drivesdk)
