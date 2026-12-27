@@ -1,0 +1,74 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: Security Scans (pip-audit, Bandit, Secrets)
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install security scanners
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit bandit
+
+      - name: Dependency vulnerability audit (pip-audit)
+        run: pip-audit -r requirements.txt
+
+      - name: Static security scan (Bandit)
+        run: bandit -r agent server ui chat.py run_tasks.py audit_view.py -ll -ii
+
+      - name: Secret-pattern check on tracked source, docs, and traces
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          pats = (
+              ("AIza", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
+              ("AQ_tok", re.compile(r"AQ\.[0-9A-Za-z._-]{20,}")),
+              ("Bearer", re.compile(r"Bearer\s+[A-Za-z0-9._\-~+/]{12,}")),
+              ("PrivKey", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+              ("EnvKeyVal", re.compile(r"GEMINI_API_KEY(?:_[1-4])?\s*=\s*(?!<|\s|$)[^\s#'\"\\]+")),
+          )
+          skip_prefixes = ("tests/",)
+          skip_files = {"eval/benchmark_adapter.py"}
+          files = [
+              f for f in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+              if f and not f.startswith(skip_prefixes) and f not in skip_files
+          ]
+          hits = []
+          for f in files:
+              text = Path(f).read_text(encoding="utf-8", errors="replace")
+              for i, line in enumerate(text.splitlines(), 1):
+                  for label, pat in pats:
+                      if pat.search(line):
+                          hits.append(f"{f}:{i} [{label}]")
+          if hits:
+              print("Potential secrets detected:")
+              for h in hits:
+                  print(" ", h)
+              sys.exit(1)
+          print(f"Secret scan clean across {len(files)} tracked files.")
+          PY
