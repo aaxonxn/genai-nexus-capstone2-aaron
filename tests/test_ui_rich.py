@@ -43,22 +43,45 @@ def test_welcome_screen_reflects_real_state_and_ascii_fallback():
             engineer_name="Kavya Raghunathan",
             model_name="gemini-3.5-flash-lite",
             mcp_verified=True,
-            mcp_tool_count=27,
+            mcp_tool_count=28,
             quota_available=1,
             quota_total=4,
             quota_active_slot="project_2",
+            simulated_now_utc="2026-12-19T11:52:00Z",
+            active_freeze={
+                "active": True,
+                "freeze": {"freeze_id": "FRZ-2612", "name": "Christmas peak trading freeze", "ends_at": "2026-12-27T06:00:00Z"},
+            },
             session_id="chat-abc12345",
             trace_path="traces/chat-abc12345.jsonl",
             unicode_supported=True,
         )
     )
+    # Kept elements
     assert "V E L D R A" in uni
+    assert "AI INCIDENT RESPONSE AGENT" in uni
     assert "gemini-3.5-flash-lite" in uni
-    assert "Verified (27 tools)" in uni
+    assert "Verified (28 tools)" in uni
     assert "Kavya Raghunathan (E1057)" in uni
-    assert "1/4 cached available" in uni
+    assert "FRZ-2612" in uni
     assert "Operational" in uni
+    assert "chat-abc12345" in uni
+    assert "traces/chat-abc12345.jsonl" in uni
+    assert "Welcome back, Kavya." in uni
+    # Removed elements
+    for removed in (
+        "GEMINI",
+        "QUOTA",
+        "project key",
+        "cached available",
+        "SIM CLOCK",
+        "NOT wall-clock",
+        "Suggested prompts",
+        "Commands:",
+    ):
+        assert removed not in uni, f"Unexpected removed element on welcome screen: {removed!r}"
 
+    # When no freeze is active, the FREEZE row is omitted to keep the banner compact.
     unverified = capture_renderable(
         render_welcome_screen(
             engineer_id="E1071",
@@ -66,12 +89,15 @@ def test_welcome_screen_reflects_real_state_and_ascii_fallback():
             mcp_verified=False,
             mcp_error="spawn failed",
             credentials_configured=False,
+            active_freeze={"active": False},
             unicode_supported=False,
         )
     )
     assert "Unverified" in unverified
-    assert "Missing API credentials" in unverified
+    assert "Setup required" in unverified
+    assert "FREEZE" not in unverified
     assert "Operational" not in unverified
+    assert "GEMINI" not in unverified
 
 
 def test_severity_and_approval_badges():
@@ -292,3 +318,107 @@ def test_status_panel_never_leaks_fingerprints():
     assert "1/2 cached available" in out
     assert "project_2" in out
     assert "fingerprint" not in out.lower()
+
+
+def test_f5_quota_exception_handling_never_masks_state_errors(monkeypatch: pytest.MonkeyPatch):
+    """F5: MissingCredentialsError -> 'missing'; unrelated exception -> 'error' (no secret text leaked)."""
+    def raise_missing():
+        raise MissingCredentialsError("GEMINI_API_KEY is not set")
+
+    monkeypatch.setattr(chat, "GeminiKeyManager", raise_missing)
+    st_missing = chat._read_cached_quota()
+    assert st_missing["credentials_status"] == "missing"
+    assert st_missing["configured"] is False
+
+    def raise_perm():
+        synthetic = "AIza" + "Sy" + "0" * 33
+        raise PermissionError(f"cannot read /secret/path/{synthetic}")
+
+    monkeypatch.setattr(chat, "GeminiKeyManager", raise_perm)
+    st_err = chat._read_cached_quota()
+    assert st_err["credentials_status"] == "error"
+    assert st_err["error"] == "PermissionError"
+    assert "AIza" not in str(st_err)
+
+    banner_err = capture_renderable(
+        render_welcome_screen(
+            engineer_id="E1057",
+            model_name="gemini-3.5-flash-lite",
+            credentials_configured=False,
+            credentials_status=st_err["credentials_status"],
+            credentials_error=st_err["error"],
+            unicode_supported=False,
+        )
+    )
+    assert "Degraded" in banner_err
+    assert "GEMINI" not in banner_err
+    assert "Missing API credentials" not in banner_err
+
+    status_err = capture_renderable(
+        render_status_panel(
+            session_id="s1",
+            user_id="E1057",
+            trace_path="traces/s1.jsonl",
+            model_name="gemini-3.5-flash-lite",
+            mcp_verified=True,
+            mcp_tool_count=28,
+            quota_snapshot=st_err,
+            unicode_supported=False,
+        )
+    )
+    assert "State/init error (PermissionError)" in status_err
+    assert "Missing API credentials" not in status_err
+
+
+def test_f7_simulated_clock_and_freeze_visibility_and_recovery_warning():
+    """F7: welcome shows active freeze only (no sim clock/quota/key counts); status shows sim clock & freeze."""
+    freeze = {
+        "active": True,
+        "freeze": {"freeze_id": "FRZ-2612", "name": "Christmas peak trading freeze", "ends_at": "2026-12-27T06:00:00Z"},
+    }
+    welcome = capture_renderable(
+        render_welcome_screen(
+            engineer_id="E1057",
+            model_name="gemini-3.5-flash-lite",
+            mcp_verified=True,
+            mcp_tool_count=28,
+            quota_available=4,
+            quota_total=4,
+            quota_active_slot="project_2",
+            simulated_now_utc="2026-12-19T11:52:00Z",
+            active_freeze=freeze,
+            unicode_supported=False,
+        )
+    )
+    assert "FRZ-2612" in welcome
+    assert "SIM CLOCK" not in welcome
+    assert "NOT wall-clock" not in welcome
+    assert "Configured (4 project key(s))" not in welcome
+    assert "QUOTA" not in welcome
+
+    status = capture_renderable(
+        render_status_panel(
+            session_id="s1",
+            user_id="E1057",
+            trace_path="traces/s1.jsonl",
+            model_name="gemini-3.5-flash-lite",
+            mcp_verified=True,
+            mcp_tool_count=28,
+            quota_snapshot={"configured": True, "configured_projects": 4, "available_projects": 4, "rotation_enabled": True, "projects": []},
+            simulated_now_utc="2026-12-19T11:52:00Z",
+            active_freeze={"active": False},
+            unicode_supported=False,
+        )
+    )
+    assert "2026-12-19T11:52:00Z" in status
+    assert "NOT wall-clock" in status
+    assert "No active production freeze" in status
+
+    verif_panel = render_action_verification_panel(
+        {"succeeded": [{"tool": "restart_service", "service": "payments", "environment": "production"}], "pending_approvals": [], "failed_or_blocked": []},
+        verification_results=[{"tool": "restart_service", "status": "verified_succeeded", "recovery_status": "recovery_not_confirmed", "recovery_detail": "linked alert ALT-7874 remains firing"}],
+    )
+    assert verif_panel is not None
+    vtxt = capture_renderable(verif_panel)
+    assert "Recovery NOT confirmed" in vtxt
+    assert "ALT-7874" in vtxt

@@ -31,6 +31,7 @@ from agent.gemini_key_manager import (  # noqa: E402
     GeminiKeyManager,
 )
 from agent.mcp_client import open_mcp_client  # noqa: E402
+from agent.tracing import TraceWriter  # noqa: E402
 from ui import (  # noqa: E402
     create_console,
     read_user_message,
@@ -90,6 +91,23 @@ def _lookup_engineer_name(employee_id: str) -> str | None:
     return None
 
 
+def _lookup_backend_context() -> dict[str, Any]:
+    """Best-effort read-only lookup of simulated backend UTC clock and active freeze."""
+    try:
+        if str(DATA_DIR) not in sys.path:
+            sys.path.insert(0, str(DATA_DIR))
+        import backend  # type: ignore[import-not-found]
+
+        sim_now = str(backend.now())
+        freeze_info = backend.get_change_freeze()
+        return {
+            "simulated_now_utc": sim_now,
+            "active_freeze": freeze_info if isinstance(freeze_info, dict) else None,
+        }
+    except Exception:
+        return {"simulated_now_utc": None, "active_freeze": None}
+
+
 def _read_cached_quota() -> dict[str, Any]:
     """Read non-secret cached Gemini project state without making any network probe."""
     try:
@@ -106,6 +124,8 @@ def _read_cached_quota() -> dict[str, Any]:
         ]
         return {
             "configured": True,
+            "credentials_status": "configured",
+            "error": None,
             "model": st["model"],
             "configured_projects": st["configured_projects"],
             "available_projects": st["available_projects"],
@@ -116,6 +136,8 @@ def _read_cached_quota() -> dict[str, Any]:
     except MissingCredentialsError:
         return {
             "configured": False,
+            "credentials_status": "missing",
+            "error": None,
             "model": os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL,
             "configured_projects": 0,
             "available_projects": 0,
@@ -123,9 +145,13 @@ def _read_cached_quota() -> dict[str, Any]:
             "rotation_enabled": False,
             "projects": [],
         }
-    except Exception:
+    except Exception as exc:
+        # Never mask state-file, permission, or initialization errors as missing credentials,
+        # and never expose raw exception text that might reference secrets or local paths.
         return {
             "configured": False,
+            "credentials_status": "error",
+            "error": type(exc).__name__,
             "model": os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL,
             "configured_projects": 0,
             "available_projects": 0,
@@ -152,12 +178,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     user_id = args.user.strip().upper()
     session_id = args.session or f"chat-{uuid.uuid4().hex[:8]}"
-    trace_path = f"traces/{session_id}.jsonl"
+    # Always match the exact sanitized filename created by TraceWriter.
+    trace_path = str(Path("traces") / TraceWriter(session_id).path.name)
     use_unicode = supports_unicode(sys.stdout, force_ascii=bool(args.ascii))
     console = create_console()
     use_default_respond = respond is _default_respond
 
     engineer_name = _lookup_engineer_name(user_id) if use_default_respond else None
+    backend_ctx = _lookup_backend_context() if use_default_respond else {"simulated_now_utc": None, "active_freeze": None}
     quota = _read_cached_quota() if use_default_respond else None
     if use_default_respond:
         with console.status("[cyan]Verifying local MCP server...[/cyan]", spinner="dots"):
@@ -178,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
             quota_total=(quota or {}).get("configured_projects") if (quota or {}).get("configured") else None,
             quota_active_slot=(quota or {}).get("active_key"),
             credentials_configured=bool((quota or {}).get("configured", True)),
+            credentials_status=(quota or {}).get("credentials_status"),
+            credentials_error=(quota or {}).get("error"),
+            simulated_now_utc=backend_ctx.get("simulated_now_utc"),
+            active_freeze=backend_ctx.get("active_freeze"),
             session_id=session_id,
             trace_path=trace_path,
             unicode_supported=use_unicode,
@@ -205,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if cmd == "status":
             current_quota = _read_cached_quota() if use_default_respond else quota
+            current_ctx = _lookup_backend_context() if use_default_respond else backend_ctx
             console.print(
                 render_status_panel(
                     session_id=session_id,
@@ -214,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
                     mcp_verified=mcp_ok,
                     mcp_tool_count=mcp_tools,
                     quota_snapshot=current_quota,
+                    simulated_now_utc=current_ctx.get("simulated_now_utc"),
+                    active_freeze=current_ctx.get("active_freeze"),
                     unicode_supported=use_unicode,
                 )
             )

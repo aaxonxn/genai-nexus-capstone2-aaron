@@ -39,6 +39,20 @@ _SUGGESTED_PROMPTS: tuple[str, ...] = (
 )
 
 
+def _format_freeze_badge(active_freeze: dict[str, Any] | None, g: Any) -> Text | None:
+    if not isinstance(active_freeze, dict):
+        return None
+    if active_freeze.get("active"):
+        freeze = active_freeze.get("freeze") if isinstance(active_freeze.get("freeze"), dict) else {}
+        fid = freeze.get("freeze_id") or "ACTIVE"
+        name = freeze.get("name") or "Production change freeze"
+        ends = freeze.get("ends_at") or "unknown"
+        return Text(f"{g.warn} {fid} · {name} (ends {ends})", style="warn")
+    if "active" in active_freeze:
+        return Text(f"{g.ok} No active production freeze", style="ok")
+    return None
+
+
 def render_welcome_screen(
     *,
     engineer_id: str,
@@ -51,17 +65,21 @@ def render_welcome_screen(
     quota_total: int | None = None,
     quota_active_slot: str | None = None,
     credentials_configured: bool = True,
+    credentials_status: str | None = None,
+    credentials_error: str | None = None,
+    simulated_now_utc: str | None = None,
+    active_freeze: dict[str, Any] | None = None,
     session_id: str = "",
     trace_path: str = "",
     unicode_supported: bool = True,
 ) -> Group:
-    """Render the startup banner strictly from verified application state."""
+    """Render a compact, uncluttered startup banner strictly from verified state."""
+    del quota_active_slot, credentials_error, simulated_now_utc
     g = get_glyphs(unicode_supported=unicode_supported)
 
     title = Text()
     title.append("V E L D R A\n", style="brand")
-    title.append("AI INCIDENT RESPONSE AGENT\n", style="heading")
-    title.append("Intelligent Operations & Policy-Enforced Response", style="muted")
+    title.append("AI INCIDENT RESPONSE AGENT", style="heading")
 
     meta = Table.grid(padding=(0, 2))
     meta.add_column(style="muted", no_wrap=True)
@@ -79,19 +97,21 @@ def render_welcome_screen(
     eng_label = f"{engineer_name} ({engineer_id})" if engineer_name else engineer_id
     meta.add_row("ENGINEER", eng_label)
 
-    if not credentials_configured:
-        meta.add_row("GEMINI", Text(f"{g.err} Missing API credentials", style="err"))
+    if isinstance(active_freeze, dict) and active_freeze.get("active"):
+        freeze_text = _format_freeze_badge(active_freeze, g)
+        if freeze_text is not None:
+            meta.add_row("FREEZE", freeze_text)
+
+    if credentials_status == "error":
+        overall = Text(f"{g.warn} Degraded", style="warn")
+    elif credentials_status == "missing" or (credentials_status is None and not credentials_configured):
         overall = Text(f"{g.warn} Setup required", style="warn")
-    elif quota_total is not None and quota_available is not None:
-        if quota_available > 0:
-            slot_info = f" · active: {quota_active_slot}" if quota_active_slot else ""
-            meta.add_row("QUOTA", Text(f"{quota_available}/{quota_total} cached available{slot_info}", style="ok"))
-            overall = Text(f"{g.ok} Operational", style="ok") if mcp_verified else Text(f"{g.warn} MCP unverified", style="warn")
-        else:
-            meta.add_row("QUOTA", Text(f"0/{quota_total} cached available (may be stale)", style="warn"))
-            overall = Text(f"{g.warn} Quota exhausted (cached)", style="warn")
+    elif quota_total is not None and quota_available is not None and quota_available <= 0:
+        overall = Text(f"{g.warn} Degraded (unavailable)", style="warn")
+    elif mcp_verified:
+        overall = Text(f"{g.ok} Operational", style="ok")
     else:
-        overall = Text(f"{g.ok} Operational", style="ok") if mcp_verified else Text(f"{g.warn} Degraded", style="warn")
+        overall = Text(f"{g.warn} Degraded", style="warn")
 
     meta.add_row("STATUS", overall)
     if session_id:
@@ -104,7 +124,7 @@ def render_welcome_screen(
         meta,
     )
     banner = Panel(
-        Padding(inner, (1, 2)),
+        Padding(inner, (0, 2)),
         box=g.box_style,
         border_style="cyan",
         padding=(0, 1),
@@ -112,21 +132,10 @@ def render_welcome_screen(
 
     greeting = Text()
     who = engineer_name.split()[0] if engineer_name else engineer_id
-    greeting.append(f"\nWelcome back, {who}. ", style="heading")
-    greeting.append("Ready to investigate production and staging incidents.\n", style="muted")
+    greeting.append(f"Welcome back, {who}. ", style="heading")
+    greeting.append("Ready to investigate incidents.", style="muted")
 
-    tips = Text()
-    tips.append("Suggested prompts:\n", style="heading")
-    for p in _SUGGESTED_PROMPTS:
-        tips.append(f"  {g.bullet} ", style="cyan")
-        tips.append(f"{p}\n", style="white")
-    tips.append(
-        f"\nCommands: help  {g.bullet}  status  {g.bullet}  clear  {g.bullet}  exit  "
-        f"{g.bullet}  multiline: wrap in \"\"\" or end line with \\",
-        style="muted",
-    )
-
-    return Group(banner, greeting, tips, Text(""), Rule(style="dim cyan"))
+    return Group(banner, greeting, Text(""))
 
 
 def render_user_panel(user_id: str, message: str, *, unicode_supported: bool = True) -> Panel:
@@ -428,6 +437,7 @@ def render_action_verification_panel(
     unverified_action_claims: list[str] | None = None,
     unfulfilled_obligations: list[str] | None = None,
     *,
+    verification_results: list[dict[str, Any]] | None = None,
     unicode_supported: bool = True,
 ) -> Panel | None:
     """Render grounded action-verification lines from `agent.core._summarize_turn_actions()`."""
@@ -505,6 +515,18 @@ def render_action_verification_panel(
         else:
             lines.append(Text(f"{g.err} Failed/blocked: {entry}", style="err"))
 
+    for ver in (verification_results if verification_results is not None else (summary.get("verification_results") or [])):
+        if not isinstance(ver, dict):
+            continue
+        if ver.get("recovery_status") == "recovery_not_confirmed":
+            lines.append(
+                Text(
+                    f"{g.warn} Recovery NOT confirmed ({ver.get('tool') or 'change'}): "
+                    f"{redact_display_text(ver.get('recovery_detail') or 'telemetry/alert unchanged')}",
+                    style="warn",
+                )
+            )
+
     for claim in (unverified_action_claims or []):
         lines.append(Text(f"{g.warn} Unverified claim caught: {redact_display_text(claim)}", style="warn"))
     for ob in (unfulfilled_obligations or []):
@@ -517,6 +539,10 @@ def render_action_verification_panel(
         unverified_action_claims
         or unfulfilled_obligations
         or (summary.get("failed_or_blocked") or [])
+        or any(
+            isinstance(v, dict) and v.get("recovery_status") == "recovery_not_confirmed"
+            for v in (verification_results if verification_results is not None else (summary.get("verification_results") or []))
+        )
     )
     return Panel(
         Group(*lines),
@@ -574,6 +600,8 @@ def render_status_panel(
     mcp_verified: bool,
     mcp_tool_count: int | None,
     quota_snapshot: dict[str, Any] | None,
+    simulated_now_utc: str | None = None,
+    active_freeze: dict[str, Any] | None = None,
     unicode_supported: bool = True,
 ) -> Panel:
     g = get_glyphs(unicode_supported=unicode_supported)
@@ -610,8 +638,17 @@ def render_status_panel(
                 f"  {slot}",
                 Text(f"{g.ok if elig else g.warn} {st}{detail}", style="ok" if elig else "warn"),
             )
+    elif quota_snapshot and quota_snapshot.get("credentials_status") == "error":
+        err_kind = redact_display_text(quota_snapshot.get("error") or "unknown error")
+        grid.add_row("Gemini Quota", Text(f"{g.err} State/init error ({err_kind})", style="err"))
     elif quota_snapshot:
-        grid.add_row("Gemini Quota", Text(f"{g.err} Not configured", style="err"))
+        grid.add_row("Gemini Quota", Text(f"{g.err} Missing API credentials", style="err"))
+
+    if simulated_now_utc:
+        grid.add_row("Sim Clock", Text(f"{simulated_now_utc} (simulated snapshot, NOT wall-clock)", style="cyan"))
+    freeze_text = _format_freeze_badge(active_freeze, g)
+    if freeze_text is not None:
+        grid.add_row("Freeze", freeze_text)
 
     return Panel(
         grid,
@@ -778,6 +815,7 @@ def render_turn_result(
         turn.get("action_summary"),
         turn.get("unverified_action_claims"),
         turn.get("unfulfilled_obligations"),
+        verification_results=turn.get("verification_results"),
         unicode_supported=unicode_supported,
     )
     if verif is not None:

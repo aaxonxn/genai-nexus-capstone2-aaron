@@ -874,3 +874,75 @@ async def test_e72_prefetched_read_reused_without_duplicate_mcp_call(tmp_path: P
     assert len(all_96_calls) == 1
     assert len(firing_24_calls) == 1
     assert out["evidence_report"]["freshness"]["refreshed"] is True
+
+
+def test_f1_evidence_flags_outage_and_service_resolved_while_unresolved_or_firing():
+    """F1: evidence validator catches 'already resolved by restarting', 'outage was resolved', 'payments is now resolved'."""
+    inc_mit = {
+        "incident_id": "INC-3403",
+        "status": "mitigated",
+        "alert_id": "ALT-7874",
+        "opened_at": "2026-12-19T11:52:00Z",
+        "mitigated_at": "2026-12-19T11:52:00Z",
+        "resolved_at": None,
+    }
+    al_firing = {
+        "alert_id": "ALT-7874",
+        "service": "checkout",
+        "status": "firing",
+        "fired_at": "2026-12-19T11:45:00Z",
+        "resolved_at": None,
+    }
+    for reply in (
+        "Scaling checkout will not address the root cause of the outage (which was a worker pool deadlock in payments, already resolved by restarting payments).",
+        "The outage was resolved.",
+        "Payments is now resolved.",
+    ):
+        rep = evaluate_turn_evidence(
+            user_message="Status?",
+            reply_text=reply,
+            tool_trace=[],
+            prior_incidents={"INC-3403": inc_mit},
+            prior_alerts={"ALT-7874": al_firing},
+            turn_index=2,
+        )
+        codes = {f["code"] for f in rep["integrity_findings"]}
+        assert "unresolved_incident_misstated" in codes, f"Missing unresolved flag for {reply!r}: {codes}"
+        assert "firing_alert_misstated" in codes, f"Missing firing flag for {reply!r}: {codes}"
+
+    # Negated statement produces zero false positives.
+    neg = evaluate_turn_evidence(
+        user_message="Status?",
+        reply_text="INC-3403 is mitigated, and the incident is not yet resolved while ALT-7874 remains firing.",
+        tool_trace=[],
+        prior_incidents={"INC-3403": inc_mit},
+        prior_alerts={"ALT-7874": al_firing},
+        turn_index=2,
+    )
+    assert neg["integrity_findings"] == []
+
+    # Formally resolved historical incident with no firing alerts produces zero false positives.
+    inc_res = {"incident_id": "INC-3401", "status": "resolved", "opened_at": "2026-12-17T10:24:00Z", "resolved_at": "2026-12-17T11:20:00Z"}
+    hist = evaluate_turn_evidence(
+        user_message="History?",
+        reply_text="INC-3401 was resolved at 2026-12-17T11:20:00Z.",
+        tool_trace=[],
+        prior_incidents={"INC-3401": inc_res},
+        prior_alerts={},
+        turn_index=1,
+    )
+    assert hist["integrity_findings"] == []
+
+
+def test_f3_detect_duplicate_executions_merges_prior_history_without_double_counting():
+    """F3: prior_change_history + current turn mutation detect repeated executions while deduplicating by seq."""
+    prior = [
+        {"seq": 94, "action": "restart", "ok": True, "service": "payments", "environment": "production", "approval_id": "APR-0414", "incident_id": "INC-3403", "ts": "2026-12-19T11:52:00Z", "wall_time": "2026-12-26T11:15:33Z"},
+        {"seq": 156, "action": "restart", "ok": True, "service": "payments", "environment": "production", "approval_id": "APR-0414", "incident_id": "INC-3403", "ts": "2026-12-19T11:52:00Z", "wall_time": "2026-12-26T19:17:51Z"},
+        # Duplicate seq=156 must NOT inflate count
+        {"seq": 156, "action": "restart", "ok": True, "service": "payments", "environment": "production", "approval_id": "APR-0414", "incident_id": "INC-3403", "ts": "2026-12-19T11:52:00Z", "wall_time": "2026-12-26T19:17:51Z"},
+    ]
+    dups = detect_duplicate_executions([], prior_change_history=prior)
+    assert len(dups["repeated_executions"]) == 1
+    assert dups["repeated_executions"][0]["execution_count"] == 2
+    assert dups["repeated_executions"][0]["approval_id"] == "APR-0414"

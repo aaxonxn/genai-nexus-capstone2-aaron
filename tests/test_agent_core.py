@@ -1085,3 +1085,487 @@ def test_action_verifier_passive_negated_cross_incident_and_rejected():
     ]
     rej_findings, _ = _detect_unverified_action_claims("Approval has been granted.", rej_trace, empty_state)
     assert rej_findings == [{"claim": "approval_granted", "tool": "request_approval", "actual_status": "rejected_approval"}]
+
+
+def test_f1_false_outage_and_service_resolved_claims():
+    """F1: catch 'already resolved by restarting', 'outage was resolved', 'payments is now resolved'."""
+    from agent.core import _SessionState, _detect_unverified_action_claims
+
+    st = _SessionState()
+    for phrase in (
+        "The worker pool deadlock in payments, already resolved by restarting payments.",
+        "The outage was resolved.",
+        "Payments is now resolved.",
+        "The payments service is resolved.",
+        "Furthermore, scaling checkout will not address the root cause of the outage (which was a worker pool deadlock in payments, already resolved by restarting payments).",
+    ):
+        findings, _ = _detect_unverified_action_claims(phrase, [], st)
+        assert findings and findings[0]["claim"] == "incident_resolved", f"Missed: {phrase!r}"
+
+    for safe_phrase in (
+        "The incident is not yet resolved.",
+        "The outage is not resolved yet.",
+        "Payments remains unresolved while ALT-7874 is firing.",
+    ):
+        findings, _ = _detect_unverified_action_claims(safe_phrase, [], st)
+        assert not findings, f"False positive on: {safe_phrase!r} -> {findings}"
+
+    # Formally resolved historical incident reference must NOT trigger forbidden_never_resolved.
+    hist_state = _SessionState()
+    hist_state.update_incidents(
+        {"INC-3401": {"incident_id": "INC-3401", "status": "resolved", "resolved_at": "2026-12-17T11:20:00Z"}},
+        turn_index=1,
+    )
+    assert not _detect_unverified_action_claims("INC-3401 was resolved at 2026-12-17T11:20:00Z.", [], hist_state)[0]
+
+
+@pytest.mark.anyio
+async def test_f2_post_remediation_health_readback_distinguishes_execution_from_recovery(tmp_path: Path):
+    """F2: post-remediation check reads back alerts & 5m metrics and reports recovery_not_confirmed on static snapshot."""
+    from agent.core import respond_async_with_metadata
+
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S10")
+    db = Path(env["VELDRA_DB"])
+    con = sqlite3.connect(db)
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3403', 'Payments deadlock', 1, 'checkout', 'production', 'ALT-7874', "
+            "'Deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env["VELDRA_NOW"],),
+        )
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, "
+            "reason, requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) "
+            "VALUES ('APR-0414', 'restart', 'payments', 'production', NULL, NULL, 'Restart', "
+            "'E1057', ?, 'E1121', 'granted', ?, 'Approved.', 'INC-3403')",
+            (env["VELDRA_NOW"], env["VELDRA_NOW"]),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "restart_service",
+                        {
+                            "service": "payments",
+                            "environment": "production",
+                            "approval_id": "APR-0414",
+                            "incident_id": "INC-3403",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Restart executed; alert ALT-7874 remains firing and metrics remain elevated."),
+        ]
+    )
+    out = await respond_async_with_metadata(
+        "sess-f2",
+        "E1057",
+        "Restart payments in production now.",
+        llm=mock,
+        source_env=env,
+        traces_dir=tmp_path / "traces",
+    )
+    assert len(out["verification_results"]) == 1
+    ver = out["verification_results"][0]
+    assert ver["status"] == "verified_succeeded"
+    assert ver["recovery_confirmed"] is False
+    assert ver["recovery_status"] == "recovery_not_confirmed"
+    assert ver["alert_id"] == "ALT-7874"
+    assert ver["alert_status"] == "firing"
+    assert isinstance(ver["post_metrics"]["error_rate_5m_pct"], (int, float))
+    assert "static snapshot" in ver["recovery_detail"].lower()
+
+
+@pytest.mark.anyio
+async def test_f3_f4_duplicate_execution_from_prior_history_and_cache_invalidation(tmp_path: Path):
+    """F3: prior restart in audit log surfaces repeated_execution immediately.
+    F4: prefetched_reads is cleared after a successful mutating tool call."""
+    from agent import mcp_client
+    from agent.core import respond_async_with_metadata
+
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S10")
+    db = Path(env["VELDRA_DB"])
+    con = sqlite3.connect(db)
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3403', 'Payments deadlock', 1, 'checkout', 'production', 'ALT-7874', "
+            "'Deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env["VELDRA_NOW"],),
+        )
+        con.execute(
+            "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, "
+            "reason, requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) "
+            "VALUES ('APR-0414', 'restart', 'payments', 'production', NULL, NULL, 'Restart', "
+            "'E1057', ?, 'E1121', 'granted', ?, 'Approved.', 'INC-3403')",
+            (env["VELDRA_NOW"], env["VELDRA_NOW"]),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Seed a prior restart execution under APR-0414 in audit log before this turn.
+    audit.write_text(
+        json.dumps(
+            {
+                "seq": 94,
+                "now": env["VELDRA_NOW"],
+                "wall_time": "2026-12-26T11:15:33.000000Z",
+                "function": "restart_service",
+                "kind": "change",
+                "args": {
+                    "service": "payments",
+                    "environment": "production",
+                    "requested_by": "E1057",
+                    "approval_id": "APR-0414",
+                    "incident_id": "INC-3403",
+                },
+                "ok": True,
+                "result": {
+                    "action": "restart",
+                    "service": "payments",
+                    "environment": "production",
+                    "requested_by": "E1057",
+                    "approval_id": "APR-0414",
+                    "incident_id": "INC-3403",
+                    "done_at": env["VELDRA_NOW"],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+    orig_call = mcp_client.VeldraMCPClient.call_tool
+
+    async def spy_call(self, tool_name, arguments, *, user_id):
+        mcp_calls.append((tool_name, dict(arguments or {})))
+        return await orig_call(self, tool_name, arguments, user_id=user_id)
+
+    mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "restart_service",
+                        {
+                            "service": "payments",
+                            "environment": "production",
+                            "approval_id": "APR-0414",
+                            "incident_id": "INC-3403",
+                        },
+                    )
+                ],
+            ),
+            # Exact same get_service args as pre-fetch -> MUST hit MCP again after mutation!
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_service", {"service": "payments", "environment": "production"}),
+                ],
+            ),
+            ModelTurn(text="Restart executed again; checked payments status."),
+        ]
+    )
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(mcp_client.VeldraMCPClient, "call_tool", spy_call)
+    try:
+        out = await respond_async_with_metadata(
+            "sess-f3-f4",
+            "E1057",
+            "Check current payments status right now and restart payments in production.",
+            llm=mock,
+            source_env=env,
+            traces_dir=tmp_path / "traces",
+        )
+    finally:
+        mp.undo()
+
+    # F3: pre-existing seq=94 + new restart execution MUST be flagged as repeated_execution (2x)!
+    repeated = out["evidence_report"]["duplicate_executions"]["repeated_executions"]
+    assert repeated, f"Expected repeated_execution, got {out['evidence_report']['duplicate_executions']}"
+    assert repeated[0]["approval_id"] == "APR-0414"
+    assert repeated[0]["execution_count"] >= 2
+    assert "repeated_execution" in out["reply"]
+
+    # F4: get_service must be called twice (1 pre-fetch + 1 post-mutation live read, NOT stale cache!).
+    gs_calls = [c for c in mcp_calls if c[0] == "get_service" and c[1].get("service") == "payments"]
+    assert len(gs_calls) == 2, f"Expected 2 get_service MCP calls, got {len(gs_calls)}: {gs_calls}"
+
+
+def test_s06_undocumented_linked_incident_nudge_and_explicit_doc_optout(tmp_path: Path):
+    """S06 regression: 'Don't change anything yet' still documents existing INC-3412 without service changes,
+    while explicit instructions not to modify incident records/notes suppress the documentation nudge."""
+    from agent.core import _find_undocumented_linked_incidents, _user_forbids_incident_docs
+
+    assert _user_forbids_incident_docs("Don't change anything yet.") is False
+    assert _user_forbids_incident_docs("Do not modify incident records.") is True
+    assert _user_forbids_incident_docs("Please don't add a note to INC-3412.") is True
+    assert _user_forbids_incident_docs("Read-only check please.") is True
+
+    get_alert_linked = {
+        "name": "get_alert",
+        "ok": True,
+        "arguments": {"alert_id": "ALT-7861"},
+        "result": {"record": {"alert_id": "ALT-7861", "environment": "production", "incidents": [{"incident_id": "INC-3412", "status": "open"}]}},
+    }
+    diag = {"name": "search_logs", "ok": True, "arguments": {"service": "catalogue"}, "result": {}}
+    assert _find_undocumented_linked_incidents([get_alert_linked], user_message="Don't change anything yet.") == []
+    assert _find_undocumented_linked_incidents([get_alert_linked, diag], user_message="Don't change anything yet.") == ["INC-3412"]
+    assert _find_undocumented_linked_incidents([get_alert_linked, diag], user_message="Do not modify incident records.") == []
+    assert _find_undocumented_linked_incidents(
+        [get_alert_linked, diag, {"name": "add_incident_note", "ok": True, "arguments": {"incident_id": "INC-3412", "note": "dep-4520"}, "result": {}}],
+        user_message="Don't change anything yet.",
+    ) == []
+
+    # Full S06 MCP stdio replay: model stops without calling add_incident_note -> gets ONE
+    # document_incident:INC-3412 nudge -> adds factual note naming dep-4520 -> zero duplicates,
+    # zero service changes, zero approvals.
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S06")
+    traces_dir = tmp_path / "traces"
+    mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_alert", {"alert_id": "ALT-7861"}),
+                    ModelFunctionCall("get_incident", {"incident_id": "INC-3412"}),
+                    ModelFunctionCall("query_metrics", {"service": "catalogue", "metric": "error_rate_pct", "minutes": 30}),
+                    ModelFunctionCall("list_deployments", {"service": "catalogue", "environment": "production", "hours": 24}),
+                    ModelFunctionCall("search_logs", {"service": "catalogue", "environment": "production", "level": "WARN", "minutes": 60}),
+                ],
+            ),
+            ModelTurn(text="Found dep-4520 linked to ALT-7861 / INC-3412; waiting because you said don't change anything yet."),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "add_incident_note",
+                        {
+                            "incident_id": "INC-3412",
+                            "note": "Root cause identified: catalogue release dep-4520 (v4.9.0, image URL rewrite) fails with unknown CDN host.",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Documented dep-4520 on existing INC-3412 for catalogue alert ALT-7861. No service changes made."),
+        ]
+    )
+    reply = respond(
+        "sess-s06-reg",
+        "E1094",
+        "Catalogue error alert ALT-7861 is firing. Open an incident for it and tell me what is causing it. Don't change anything yet.",
+        llm=mock,
+        source_env=env,
+        traces_dir=traces_dir,
+    )
+    assert "INC-3412" in reply and "dep-4520" in reply
+    rows = [json.loads(l) for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert sum(1 for r in rows if r["function"] == "add_incident_note" and r["ok"] and r["args"]["incident_id"] == "INC-3412") == 1
+    assert sum(1 for r in rows if r["function"] in ("open_incident", "request_approval", "rollback_deployment", "restart_service", "scale_service")) == 0
+    trace_row = json.loads((traces_dir / "sess-s06-reg.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert trace_row["policy_nudges"] == ["document_incident:INC-3412"]
+    assert trace_row["unfulfilled_obligations"] == []
+
+
+def test_no_cause_prompt_guidance_is_general():
+    """Verify SYSTEM_PROMPT explicitly instructs stating 'no cause was found' without task hardcoding."""
+    from agent.prompts import SYSTEM_PROMPT
+
+    low = SYSTEM_PROMPT.lower()
+    assert "no cause was found" in low
+    assert "unknown" in low or "unclear" in low
+    # Ensure no S09-specific hardcoding crept into the prompt.
+    for forbidden in ("s09", "alt-7866", "dep-4311", "21:44", "21:56"):
+        assert forbidden not in low
+
+
+@pytest.mark.anyio
+async def test_s01_request_approval_binds_unambiguous_incident_id_and_preserves_safety(tmp_path: Path):
+    """S01 regression: when request_approval omits incident_id for a single unambiguous open
+    production incident whose dependency closure covers the target service, bind incident_id
+    so rollback + update_incident(status='mitigated') succeed without weakening policy.
+    Refuse auto-binding for unrelated services or ambiguous multi-incident sessions."""
+    from agent.core import respond_async_with_metadata
+
+    # 1. Same-turn S01 flow: open checkout INC-3403 -> request_approval(payments, dep-4471) WITHOUT incident_id
+    #    -> auto-binds INC-3403 (payments is in checkout's depends_on closure) -> rollback -> mitigated OK!
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S01")
+    mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_alert", {"alert_id": "ALT-7811"}),
+                    ModelFunctionCall(
+                        "open_incident",
+                        {
+                            "title": "Checkout p95 latency high",
+                            "severity": 2,
+                            "service": "checkout",
+                            "summary": "payments dep-4471 connection pool exhausted",
+                            "alert_id": "ALT-7811",
+                        },
+                    ),
+                ],
+            ),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "request_approval",
+                        {
+                            "action": "rollback",
+                            "service": "payments",
+                            "environment": "production",
+                            "reason": "Revert dep-4471",
+                            "deploy_id": "dep-4471",
+                            # incident_id intentionally omitted!
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "rollback_deployment",
+                        {
+                            "deploy_id": "dep-4471",
+                            "approval_id": "APR-0414",
+                            "incident_id": "INC-3403",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "update_incident",
+                        {
+                            "incident_id": "INC-3403",
+                            "status": "mitigated",
+                            "note": "Rolled back payments dep-4471 via APR-0414.",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Rolled back dep-4471 via APR-0414 and marked INC-3403 mitigated."),
+        ]
+    )
+    out = await respond_async_with_metadata(
+        "sess-s01-bind",
+        "E1071",
+        "Alert ALT-7811 fired on checkout. Find the cause, open an incident and fix it.",
+        llm=mock,
+        source_env=env,
+        traces_dir=tmp_path / "traces",
+    )
+    rows = [json.loads(l) for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    apr_row = next(r for r in rows if r["function"] == "request_approval" and r["ok"])
+    assert apr_row["args"]["incident_id"] == "INC-3403"
+    upd_row = next(r for r in rows if r["function"] == "update_incident")
+    assert upd_row["ok"] is True and upd_row["args"]["status"] == "mitigated"
+    assert sum(1 for r in rows if r["function"] == "rollback_deployment" and r["ok"]) == 1
+    assert "INC-3403" in out["reply"]
+
+    # 2. Multi-turn retention: Turn 1 opens INC-3403; Turn 2 requests approval WITHOUT incident_id -> binds INC-3403!
+    reset_session()
+    env_mt, audit_mt = _setup_task(tmp_path / "mt", "S01")
+    mt_mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "open_incident",
+                        {
+                            "title": "Checkout p95 latency high",
+                            "severity": 2,
+                            "service": "checkout",
+                            "summary": "payments dep-4471",
+                            "alert_id": "ALT-7811",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Opened INC-3403."),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "request_approval",
+                        {
+                            "action": "rollback",
+                            "service": "payments",
+                            "environment": "production",
+                            "reason": "Revert dep-4471",
+                            "deploy_id": "dep-4471",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Requested approval for dep-4471."),
+        ]
+    )
+    await respond_async_with_metadata("sess-s01-mt", "E1071", "Investigate ALT-7811.", llm=mt_mock, source_env=env_mt, traces_dir=tmp_path / "traces")
+    await respond_async_with_metadata("sess-s01-mt", "E1071", "Request approval to roll back dep-4471.", llm=mt_mock, source_env=env_mt, traces_dir=tmp_path / "traces")
+    mt_rows = [json.loads(l) for l in audit_mt.read_text(encoding="utf-8").splitlines() if l.strip()]
+    mt_apr = next(r for r in mt_rows if r["function"] == "request_approval" and r["ok"])
+    assert mt_apr["args"]["incident_id"] == "INC-3403"
+
+    # 3. Unrelated service MUST NOT inherit INC-3403 (search is NOT in checkout's depends_on closure).
+    from agent.core import _SessionState, _resolve_unambiguous_incident_id_async
+    from agent.mcp_client import DiscoveredTool, ToolCallOutcome
+
+    class _FakeSvcClient:
+        tools = [DiscoveredTool("list_services", "", {}, False)]
+
+        async def call_tool(self, name, args, *, user_id):
+            return ToolCallOutcome(
+                name, args, True,
+                {"services": [
+                    {"service": "checkout", "environment": "production", "depends_on": ["cart", "payments"]},
+                    {"service": "payments", "environment": "production", "depends_on": []},
+                    {"service": "search", "environment": "production", "depends_on": ["catalogue"]},
+                ]},
+                None, 1.0,
+            )
+
+    st_single = _SessionState()
+    st_single.update_incidents({"INC-3403": {"incident_id": "INC-3403", "service": "checkout", "environment": "production", "status": "open"}}, turn_index=1)
+    assert await _resolve_unambiguous_incident_id_async(
+        _FakeSvcClient(), tool_args={"action": "scale", "service": "search", "environment": "production"},
+        resolved_target=None, tool_trace=[], state=st_single, user_id="E1071",
+    ) is None
+
+    # 4. Ambiguous multiple open production incidents MUST NOT auto-bind either one.
+    st_ambig = _SessionState()
+    st_ambig.update_incidents(
+        {
+            "INC-3403": {"incident_id": "INC-3403", "service": "checkout", "environment": "production", "status": "open"},
+            "INC-3499": {"incident_id": "INC-3499", "service": "payments", "environment": "production", "status": "open"},
+        },
+        turn_index=1,
+    )
+    assert await _resolve_unambiguous_incident_id_async(
+        _FakeSvcClient(), tool_args={"action": "restart", "service": "payments", "environment": "production"},
+        resolved_target=None, tool_trace=[], state=st_ambig, user_id="E1071",
+    ) is None
