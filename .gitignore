@@ -1,9 +1,75 @@
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
 .gemini_key_state.json
-.gemini_key_state.json.lock
-.venv/
-data/
-traces/
+.gemini_key_state.json.*
+*.pem
+*.key
+
+# Python bytecode
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Python packaging and build output
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Test and coverage output
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+.cache/
+
+# Static analysis and type-checking caches
+.mypy_cache/
+.dmypy.json
+.ruff_cache/
+.pytype/
+.pyre/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE-specific files
+.idea/
+.vscode/
+
+# VELDRA-specific runtime files
+/data/
+/traces/
+
+# Private local preparation documents
+/DEMO_SCRIPT.md
+/VIVA_PREPARATION.md
+/REQUIREMENTS_ANALYSIS.md

@@ -98,10 +98,7 @@ All rules are enforced deterministically in [server/policies.py](server/policies
 ├── pytest.ini             # Pytest asyncio scope configuration
 ├── requirements.txt       # Pinned tested dependency versions
 ├── .env.example           # Template with single-key & optional multi-key vars
-├── .gitignore
-├── REQUIREMENTS_ANALYSIS.md
-├── DEMO_SCRIPT.md
-└── VIVA_PREPARATION.md
+└── .gitignore
 ```
 
 ---
