@@ -123,7 +123,7 @@ async def test_dynamic_discovery_gemini_schema_and_spoof_override(tmp_path: Path
         "GEMINI_API_KEY": "must-not-leak",
     }
     async with open_mcp_client(source_env=env) as client:
-        assert len(client.tools) == 27
+        assert len(client.tools) == 28
         # Every discovered tool schema must convert cleanly to Gemini FunctionDeclaration
         # with NO requested_by exposed to the LLM.
         for tool in client.tools:

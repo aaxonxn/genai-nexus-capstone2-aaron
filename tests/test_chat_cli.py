@@ -33,3 +33,29 @@ def test_chat_loop_invokes_respond_and_exits(monkeypatch: pytest.MonkeyPatch, ca
     assert seen == [("test-chat", "E1071", "What is firing?")]
     out = capsys.readouterr().out
     assert "ALT-7811 is firing." in out
+
+
+@pytest.mark.parametrize(
+    "raw_session",
+    [
+        "my demo/session:1",
+        "  spaced id  ",
+        "prod-check@2026!?",
+    ],
+)
+def test_f6_displayed_trace_path_matches_trace_writer(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    raw_session: str,
+):
+    from agent.tracing import TraceWriter
+
+    inputs = iter(["quit"])
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    monkeypatch.setattr(chat, "respond", lambda sid, uid, msg: "ok")
+    rc = chat.main(["--user", "E1057", "--session", raw_session, "--ascii"])
+    assert rc == 0
+    expected_name = TraceWriter(raw_session).path.name
+    expected_rel = str(Path("traces") / expected_name)
+    out = capsys.readouterr().out
+    assert expected_rel in out

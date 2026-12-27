@@ -50,6 +50,7 @@ READ_ONLY_TOOLS = {
     "list_change_freezes",
     "get_approval",
     "list_approvals",
+    "get_change_history",
 }
 
 MUTATING_TOOLS = {
@@ -124,7 +125,7 @@ async def test_discovery_annotations_resources_and_prompts(tmp_path: Path):
     async with _mcp_session(db, audit, now) as session:
         tools_resp = await session.list_tools()
         tools = {t.name: t for t in tools_resp.tools}
-        assert len(tools) == 27
+        assert len(tools) == 28
         assert set(tools) == READ_ONLY_TOOLS | MUTATING_TOOLS
         assert not (set(tools) & EXCLUDED_NAMES)
 
