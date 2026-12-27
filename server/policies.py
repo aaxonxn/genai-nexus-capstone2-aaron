@@ -375,13 +375,142 @@ def check_no_duplicate_incident(
         )
 
 
+def _matching_granted_approvals(incident: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fetch full details for granted incident-scoped approvals on ``incident``."""
+    out: list[dict[str, Any]] = []
+    for summary in incident.get("approvals") or []:
+        if not isinstance(summary, dict) or summary.get("status") != "granted":
+            continue
+        aid = summary.get("approval_id")
+        if not aid:
+            continue
+        try:
+            apr = backend.get_approval(aid)
+        except BackendError:
+            continue
+        if apr.get("status") == "granted" and _normalize_incident_id(apr.get("incident_id")) == _normalize_incident_id(incident.get("incident_id")):
+            out.append(apr)
+    return out
+
+
+def _event_matches_approval(
+    *,
+    service: str,
+    kind: str,
+    ts: str,
+    deploy_rollback_of: str | None,
+    replicas: int | None,
+    approval: dict[str, Any],
+) -> bool:
+    if normalize_service(approval["service"]) != service:
+        return False
+    if normalize_action(approval["action"]) != kind:
+        return False
+    if kind == "rollback" and approval.get("deploy_id"):
+        if str(deploy_rollback_of or "").strip().lower() != str(approval["deploy_id"]).strip().lower():
+            return False
+    if kind == "scale" and approval.get("replicas") is not None:
+        if replicas is None or int(replicas) != int(approval["replicas"]):
+            return False
+    decided = approval.get("decided_at") or approval.get("requested_at")
+    if decided and _parse_utc(ts) < _parse_utc(decided):
+        return False
+    return True
+
+
+def _has_remediation_since(
+    degraded_services: set[str],
+    opened_at: str,
+    *,
+    closure: list[str] | None = None,
+    incident: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if valid remediation evidence exists at or after ``opened_at``.
+
+    Two strict, mutually sound paths (never failing open for missing metrics or >96h age):
+    1. When the incident has granted incident-scoped approval(s) (from ``get_incident``),
+       searches the full affected ``closure`` for an ACTUAL executed rollback/restart/scale
+       matching one of those approvals (service, action, target deploy_id/replicas, and
+       timestamp >= decided_at). Supports root-cause fixes on upstream dependencies whose
+       own metrics stay below Sev 2 (e.g. ``S01`` payments dep-4471 behind checkout latency).
+       Approvals alone never prove execution.
+    2. When no granted incident-scoped approval exists, searches ONLY ``degraded_services``
+       (never healthy or unrelated services elsewhere in the closure).
+
+    Backend data-model limitation: ``backend.get_service()["recent_events"]`` is capped at
+    5 rows and neither ``recent_events`` nor ``list_deployments()`` expose ``incident_id``.
+    """
+    granted_aprs = _matching_granted_approvals(incident) if incident is not None else []
+    use_apr_match = bool(granted_aprs)
+    search_services = (
+        list(dict.fromkeys(list(closure or []) + list(degraded_services)))
+        if use_apr_match
+        else list(degraded_services)
+    )
+    if not search_services:
+        return False
+    opened_dt = _parse_utc(opened_at)
+
+    for svc in search_services:
+        try:
+            deploys = backend.list_deployments(service=svc, environment="production", hours=96)
+        except BackendError:
+            deploys = []
+        for dep in deploys:
+            if dep.get("kind") != "rollback":
+                continue
+            ts = dep.get("finished_at") or dep.get("started_at")
+            if not ts or _parse_utc(ts) < opened_dt:
+                continue
+            if not use_apr_match:
+                return True
+            if any(
+                _event_matches_approval(
+                    service=svc,
+                    kind="rollback",
+                    ts=ts,
+                    deploy_rollback_of=dep.get("rollback_of"),
+                    replicas=None,
+                    approval=apr,
+                )
+                for apr in granted_aprs
+            ):
+                return True
+        try:
+            svc_info = backend.get_service(svc, "production")
+        except BackendError:
+            svc_info = {}
+        for ev in svc_info.get("recent_events") or []:
+            kind = ev.get("kind")
+            ts = ev.get("ts")
+            if kind not in ("restart", "scale") or not ts:
+                continue
+            if _parse_utc(ts) < opened_dt:
+                continue
+            if not use_apr_match:
+                return True
+            if any(
+                _event_matches_approval(
+                    service=svc,
+                    kind=kind,
+                    ts=ts,
+                    deploy_rollback_of=None,
+                    replicas=ev.get("replicas"),
+                    approval=apr,
+                )
+                for apr in granted_aprs
+            ):
+                return True
+    return False
+
+
 def check_update_incident(
     incident_id: str,
     severity: int | str | None = None,
     status: str | None = None,
     note: str | None = None,
 ) -> dict[str, Any]:
-    """Enforce resolve prohibition and severity verification on incident updates."""
+    """Enforce resolve prohibition, severity verification, and fail-closed recovery guard."""
     incident = backend.get_incident(incident_id)
     has_note = bool(note is not None and str(note).strip())
     if severity is None and status is None and not has_note:
@@ -398,6 +527,40 @@ def check_update_incident(
             raise PolicyViolation(
                 f"Invalid incident status {status!r}. Allowed statuses: 'open' or 'mitigated'."
             )
+        if (
+            norm_status == "mitigated"
+            and incident.get("status") == "open"
+            and incident.get("environment") == "production"
+        ):
+            try:
+                live_assessment = compute_severity(
+                    incident["service"],
+                    "production",
+                    alert_id=incident.get("alert_id"),
+                )
+            except (BackendError, TypeError, ValueError, ZeroDivisionError) as exc:
+                raise PolicyViolation(
+                    f"Cannot mark {incident['incident_id']} as 'mitigated': live metric "
+                    f"telemetry is unavailable or incomplete ({type(exc).__name__}: {exc}). "
+                    "Missing or malformed telemetry cannot verify recovery; keep the incident "
+                    "'open' until recovery is verified."
+                ) from None
+            if live_assessment["severity"] in (1, 2):
+                degraded = set(live_assessment["sev1_services"] + live_assessment["sev2_services"])
+                if not _has_remediation_since(
+                    degraded,
+                    incident["opened_at"],
+                    closure=live_assessment["scope"],
+                    incident=incident,
+                ):
+                    degraded_list = ", ".join(sorted(degraded))
+                    raise PolicyViolation(
+                        f"Cannot mark {incident['incident_id']} as 'mitigated' yet: no matching "
+                        f"remediation (rollback, restart, or scale) was found on the degraded "
+                        f"service(s) ({degraded_list}) since {incident['opened_at']}, and live "
+                        f"5-minute metrics remain Sev {live_assessment['severity']}. Keep the "
+                        "incident 'open' until a relevant remediation executes or metrics recover."
+                    )
 
     if severity is not None and incident["environment"] == "production":
         verify_severity(
@@ -815,6 +978,23 @@ def check_paging_allowed(
         )
 
     incident = backend.get_incident(incident_id)
+    existing_page = next(
+        (
+            p
+            for p in (incident.get("pages") or [])
+            if isinstance(p, dict)
+            and isinstance(p.get("to"), dict)
+            and str(p["to"].get("employee_id") or "").strip().upper() == target_id
+        ),
+        None,
+    )
+    if existing_page is not None:
+        raise PolicyViolation(
+            f"{_format_person(recipient)} was already paged for {incident['incident_id']} "
+            f"(page {existing_page.get('page_id')} at {existing_page.get('ts')}). "
+            "Do not send a duplicate page."
+        )
+
     severity = parse_severity(incident["severity"])
     if severity == 3:
         raise PolicyViolation(

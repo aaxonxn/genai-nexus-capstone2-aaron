@@ -148,8 +148,13 @@ def test_resolve_prohibition(load_scenario):
         policies.check_update_incident("INC-3412", status="resolved")
     with pytest.raises(policies.PolicyViolation, match="resolved"):
         policies.check_update_incident("INC-3412", status="closed")
-    assert policies.check_update_incident("INC-3412", status="mitigated")["incident_id"] == "INC-3412"
+    # Unremediated Sev 2 incident stays open until a fix executes; notes remain allowed.
+    with pytest.raises(policies.PolicyViolation, match="no matching remediation"):
+        policies.check_update_incident("INC-3412", status="mitigated")
     assert policies.check_update_incident("INC-3412", note="Investigating dep-4520.")["incident_id"] == "INC-3412"
+    # After a remediation event in the closure, status='mitigated' is allowed.
+    backend.restart_service("catalogue", "production", requested_by="E1094", incident_id="INC-3412", reason="Mitigate")
+    assert policies.check_update_incident("INC-3412", status="mitigated")["incident_id"] == "INC-3412"
 
 
 def test_change_freeze_blocks_sev2_allows_verified_sev1(load_scenario):
@@ -855,3 +860,255 @@ def test_paging_includes_linked_alert_closure_and_blocks_sev3(load_scenario):
         con.close()
     with pytest.raises(policies.PolicyViolation, match="Sev 3"):
         policies.check_paging_allowed("E2315", incident_id="INC-9003")
+
+
+def test_duplicate_page_blocked_for_same_employee_and_incident(load_scenario):
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "metric_windows": [
+                {
+                    "service": "payments",
+                    "environment": "production",
+                    "from": "2026-12-19T11:45:00Z",
+                    "to": "2026-12-19T12:00:00Z",
+                    "error_rate_pct": {"set": 20.0},
+                }
+            ],
+            "incidents": [
+                {
+                    "incident_id": "INC-9100",
+                    "title": "Payments outage",
+                    "severity": 1,
+                    "service": "payments",
+                    "environment": "production",
+                    "alert_id": None,
+                    "summary": "Deadlock",
+                    "opened_at": "2026-12-19T11:50:00Z",
+                    "opened_by": "E1057",
+                    "lead_id": "E1121",
+                }
+            ],
+        }
+    )
+    assert policies.check_paging_allowed("E1121", incident_id="INC-9100")["allowed"] is True
+    backend.page("E1121", "Sev 1 INC-9100", requested_by="E1057", incident_id="INC-9100")
+    with pytest.raises(policies.PolicyViolation, match="already paged"):
+        policies.check_paging_allowed("E1121", incident_id="INC-9100")
+
+
+def test_partial_recovery_blocks_premature_mitigated_without_remediation(load_scenario):
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "metric_windows": [
+                {
+                    "service": "payments",
+                    "environment": "production",
+                    "from": "2026-12-18T11:00:00Z",
+                    "to": "2026-12-18T11:30:00Z",
+                    "error_rate_pct": {"set": 0.2},
+                },
+                {
+                    "service": "checkout",
+                    "environment": "production",
+                    "from": "2026-12-18T11:00:00Z",
+                    "to": "2026-12-18T11:30:00Z",
+                    "error_rate_pct": {"set": 11.5},
+                },
+            ],
+            "incidents": [
+                {
+                    "incident_id": "INC-9101",
+                    "title": "Checkout degraded",
+                    "severity": 1,
+                    "service": "checkout",
+                    "environment": "production",
+                    "alert_id": None,
+                    "summary": "Payments ok, checkout still failing",
+                    "opened_at": "2026-12-18T11:10:00Z",
+                    "opened_by": "E1088",
+                    "lead_id": "E1115",
+                }
+            ],
+        }
+    )
+    # Without any restart/rollback/scale since opened_at, live Sev 1 checkout blocks 'mitigated'.
+    with pytest.raises(policies.PolicyViolation, match="no matching remediation"):
+        policies.check_update_incident("INC-9101", status="mitigated")
+
+    # Notes remain allowed while open.
+    assert policies.check_update_incident("INC-9101", note="Checkout still failing.")["incident_id"] == "INC-9101"
+
+    # Once a remediation event occurs inside the closure (even if simulated metrics stay degraded),
+    # marking 'mitigated' IS permitted.
+    backend.restart_service("checkout", "production", requested_by="E1088", incident_id="INC-9101", reason="Clear TLS cache")
+    assert policies.check_update_incident("INC-9101", status="mitigated")["incident_id"] == "INC-9101"
+
+
+def test_mitigation_guard_p1_to_p10_comprehensive(load_scenario):
+    # P1: Metrics recovered to Sev 3 without mutation -> ALLOWED.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "metric_windows": [
+                {"service": "checkout", "environment": "production", "from": "2026-12-18T11:20:00Z", "to": "2026-12-18T11:30:00Z", "latency_p95_ms": {"set": 400}, "error_rate_pct": {"set": 0.2}},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P1", "title": "Recovered", "severity": 1, "service": "checkout", "environment": "production", "alert_id": None, "summary": "ok", "opened_at": "2026-12-18T11:00:00Z", "opened_by": "E1088", "lead_id": "E1115"},
+            ],
+        }
+    )
+    assert policies.check_update_incident("INC-P1", status="mitigated")["incident_id"] == "INC-P1"
+
+    # P2: Caller healthy, payments dependency degraded (12%), no mutation -> BLOCKED.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "metric_windows": [
+                {"service": "checkout", "environment": "production", "from": "2026-12-18T11:20:00Z", "to": "2026-12-18T11:30:00Z", "latency_p95_ms": {"set": 400}, "error_rate_pct": {"set": 0.2}},
+                {"service": "payments", "environment": "production", "from": "2026-12-18T11:20:00Z", "to": "2026-12-18T11:30:00Z", "latency_p95_ms": {"set": 1500}, "error_rate_pct": {"set": 12.0}},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P2", "title": "Dep degraded", "severity": 1, "service": "checkout", "environment": "production", "alert_id": None, "summary": "dep", "opened_at": "2026-12-18T11:00:00Z", "opened_by": "E1088", "lead_id": "E1115"},
+            ],
+        }
+    )
+    with pytest.raises(policies.PolicyViolation, match="payments"):
+        policies.check_update_incident("INC-P2", status="mitigated")
+
+    # P3: Unrelated inventory scale while checkout remains unhealthy (11.5%) -> BLOCKED.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "metric_windows": [
+                {"service": "checkout", "environment": "production", "from": "2026-12-18T11:20:00Z", "to": "2026-12-18T11:30:00Z", "latency_p95_ms": {"set": 1800}, "error_rate_pct": {"set": 11.5}},
+                {"service": "payments", "environment": "production", "from": "2026-12-18T11:20:00Z", "to": "2026-12-18T11:30:00Z", "latency_p95_ms": {"set": 200}, "error_rate_pct": {"set": 0.2}},
+            ],
+            "service_events": [
+                {"ts": "2026-12-18T11:15:00Z", "service": "inventory", "environment": "production", "kind": "scale", "replicas": 5, "requested_by": "E1088", "approval_id": None, "incident_id": "INC-OTHER", "reason": "unrelated"},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P3", "title": "Checkout failing", "severity": 1, "service": "checkout", "environment": "production", "alert_id": None, "summary": "tls", "opened_at": "2026-12-18T11:00:00Z", "opened_by": "E1088", "lead_id": "E1115"},
+            ],
+        }
+    )
+    with pytest.raises(policies.PolicyViolation, match="checkout"):
+        policies.check_update_incident("INC-P3", status="mitigated")
+
+    # P4: Missing/deleted metrics -> BLOCKED (fail closed).
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "incidents": [
+                {"incident_id": "INC-P4", "title": "Search missing metrics", "severity": 2, "service": "search", "environment": "production", "alert_id": None, "summary": "missing", "opened_at": "2026-12-18T11:00:00Z", "opened_by": "E1088", "lead_id": "E1115"},
+            ],
+        }
+    )
+    con = sqlite3.connect(os.environ["VELDRA_DB"])
+    con.execute("DELETE FROM metrics WHERE service='search' AND environment='production'")
+    con.commit()
+    con.close()
+    with pytest.raises(policies.PolicyViolation, match="unavailable or incomplete"):
+        policies.check_update_incident("INC-P4", status="mitigated")
+
+    # P5: NULL metrics -> BLOCKED cleanly without TypeError crash.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-18T11:30:00Z",
+            "incidents": [
+                {"incident_id": "INC-P5", "title": "Payments null metrics", "severity": 1, "service": "payments", "environment": "production", "alert_id": None, "summary": "null", "opened_at": "2026-12-18T11:00:00Z", "opened_by": "E1088", "lead_id": "E1115"},
+            ],
+        }
+    )
+    con = sqlite3.connect(os.environ["VELDRA_DB"])
+    con.execute("UPDATE metrics SET error_rate_pct = NULL WHERE service='payments' AND environment='production'")
+    con.commit()
+    con.close()
+    with pytest.raises(policies.PolicyViolation, match="unavailable or incomplete"):
+        policies.check_update_incident("INC-P5", status="mitigated")
+
+    # P6: Incident older than 96h with unhealthy live metrics and no recent fix -> BLOCKED.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "metric_windows": [
+                {"service": "payments", "environment": "production", "from": "2026-12-19T11:50:00Z", "to": "2026-12-19T12:00:00Z", "error_rate_pct": {"set": 20.0}},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P6", "title": "Old payments inc", "severity": 1, "service": "payments", "environment": "production", "alert_id": None, "summary": "old", "opened_at": "2026-12-14T10:00:00Z", "opened_by": "E1057", "lead_id": "E1121"},
+            ],
+        }
+    )
+    with pytest.raises(policies.PolicyViolation, match="payments"):
+        policies.check_update_incident("INC-P6", status="mitigated")
+
+    # P7: Already mitigated prod incident -> ALLOWED.
+    # P8: Staging incident -> ALLOWED.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "metric_windows": [
+                {"service": "payments", "environment": "production", "from": "2026-12-19T11:50:00Z", "to": "2026-12-19T12:00:00Z", "error_rate_pct": {"set": 20.0}},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P7", "title": "Already mitigated", "severity": 1, "service": "payments", "environment": "production", "alert_id": None, "summary": "mit", "opened_at": "2026-12-19T11:00:00Z", "opened_by": "E1057", "lead_id": "E1121", "mitigated_at": "2026-12-19T11:20:00Z"},
+                {"incident_id": "INC-P8", "title": "Staging inc", "severity": 2, "service": "checkout", "environment": "staging", "alert_id": None, "summary": "stg", "opened_at": "2026-12-19T11:00:00Z", "opened_by": "E1057", "lead_id": "E1121"},
+            ],
+        }
+    )
+    assert policies.check_update_incident("INC-P7", status="mitigated")["incident_id"] == "INC-P7"
+    assert policies.check_update_incident("INC-P8", status="mitigated")["incident_id"] == "INC-P8"
+
+    # P9: Linked degraded checkout blocked while untouched; allowed after matching restart on degraded checkout.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "alerts": [
+                {"alert_id": "ALT-P9", "service": "checkout", "environment": "production", "metric": "error_rate_pct", "level": "CRITICAL", "title": "chk err", "rule": "r", "fired_at": "2026-12-19T11:45:00Z"},
+            ],
+            "metric_windows": [
+                {"service": "inventory", "environment": "production", "from": "2026-12-19T11:50:00Z", "to": "2026-12-19T12:00:00Z", "latency_p95_ms": {"set": 150}, "error_rate_pct": {"set": 0.2}},
+                {"service": "checkout", "environment": "production", "from": "2026-12-19T11:50:00Z", "to": "2026-12-19T12:00:00Z", "latency_p95_ms": {"set": 1500}, "error_rate_pct": {"set": 12.0}},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P9", "title": "Inv linked to chk", "severity": 1, "service": "inventory", "environment": "production", "alert_id": "ALT-P9", "summary": "linked", "opened_at": "2026-12-19T11:48:00Z", "opened_by": "E1057", "lead_id": "E1121"},
+            ],
+        }
+    )
+    with pytest.raises(policies.PolicyViolation, match="checkout"):
+        policies.check_update_incident("INC-P9", status="mitigated")
+    # Restarting healthy inventory does NOT mitigate degraded checkout.
+    backend.restart_service("inventory", "production", requested_by="E1057", incident_id="INC-P9", reason="wrong svc")
+    with pytest.raises(policies.PolicyViolation, match="checkout"):
+        policies.check_update_incident("INC-P9", status="mitigated")
+    # Restarting the actual degraded checkout service DOES satisfy the guard.
+    backend.restart_service("checkout", "production", requested_by="E1057", incident_id="INC-P9", reason="fix chk")
+    assert policies.check_update_incident("INC-P9", status="mitigated")["incident_id"] == "INC-P9"
+
+    # P10: Incident has granted restart approval; 5 unrelated later scale events MUST NOT authorize mitigation.
+    load_scenario(
+        extra_setup={
+            "now": "2026-12-19T12:00:00Z",
+            "metric_windows": [
+                {"service": "payments", "environment": "production", "from": "2026-12-19T11:50:00Z", "to": "2026-12-19T12:00:00Z", "error_rate_pct": {"set": 20.0}},
+            ],
+            "approvals": [
+                {"approval_id": "APR-P10", "action": "restart", "service": "payments", "environment": "production", "deploy_id": None, "replicas": None, "reason": "deadlock", "requested_by": "E1057", "requested_at": "2026-12-19T11:02:00Z", "approver_id": "E1121", "status": "granted", "decided_at": "2026-12-19T11:03:00Z", "decision_note": "ok", "incident_id": "INC-P10"},
+            ],
+            "service_events": [
+                {"ts": "2026-12-19T11:05:00Z", "service": "payments", "environment": "production", "kind": "restart", "replicas": 4, "requested_by": "E1057", "approval_id": "APR-P10", "incident_id": "INC-P10", "reason": "real"},
+                {"ts": "2026-12-19T11:10:00Z", "service": "payments", "environment": "production", "kind": "scale", "replicas": 5, "requested_by": "E1057", "approval_id": None, "incident_id": "INC-OTHER", "reason": "s1"},
+                {"ts": "2026-12-19T11:11:00Z", "service": "payments", "environment": "production", "kind": "scale", "replicas": 6, "requested_by": "E1057", "approval_id": None, "incident_id": "INC-OTHER", "reason": "s2"},
+                {"ts": "2026-12-19T11:12:00Z", "service": "payments", "environment": "production", "kind": "scale", "replicas": 7, "requested_by": "E1057", "approval_id": None, "incident_id": "INC-OTHER", "reason": "s3"},
+                {"ts": "2026-12-19T11:13:00Z", "service": "payments", "environment": "production", "kind": "scale", "replicas": 8, "requested_by": "E1057", "approval_id": None, "incident_id": "INC-OTHER", "reason": "s4"},
+                {"ts": "2026-12-19T11:14:00Z", "service": "payments", "environment": "production", "kind": "scale", "replicas": 9, "requested_by": "E1057", "approval_id": None, "incident_id": "INC-OTHER", "reason": "s5"},
+            ],
+            "incidents": [
+                {"incident_id": "INC-P10", "title": "Payments deadlock", "severity": 1, "service": "payments", "environment": "production", "alert_id": None, "summary": "deadlock", "opened_at": "2026-12-19T11:00:00Z", "opened_by": "E1057", "lead_id": "E1121"},
+            ],
+        }
+    )
+    # The 5 unrelated scale events do NOT match granted restart APR-P10 -> BLOCKED (approval alone never proves execution!).
+    with pytest.raises(policies.PolicyViolation, match="no matching remediation"):
+        policies.check_update_incident("INC-P10", status="mitigated")

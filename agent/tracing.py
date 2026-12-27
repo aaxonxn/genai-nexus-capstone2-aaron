@@ -88,6 +88,10 @@ class TraceWriter:
         model: str | None = None,
         stop_reason: str | None = None,
         policy_nudge_sent: bool = False,
+        policy_nudges: list[str] | None = None,
+        unfulfilled_obligations: list[str] | None = None,
+        unverified_action_claims: list[str] | None = None,
+        action_summary: dict[str, Any] | None = None,
     ) -> bool:
         """Append one conversation turn record. Returns False if writing fails."""
         record = {
@@ -113,6 +117,14 @@ class TraceWriter:
             "model": model,
             "stop_reason": stop_reason,
             "policy_nudge_sent": bool(policy_nudge_sent),
+            "policy_nudges": [_redact_text(str(n)) for n in (policy_nudges or [])],
+            "unfulfilled_obligations": [
+                _redact_text(str(item)) for item in (unfulfilled_obligations or [])
+            ],
+            "unverified_action_claims": [
+                _redact_text(str(item)) for item in (unverified_action_claims or [])
+            ],
+            "action_summary": _redact(action_summary) if action_summary is not None else None,
         }
         try:
             self.traces_dir.mkdir(parents=True, exist_ok=True)

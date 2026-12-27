@@ -129,15 +129,22 @@ def _coverage_window(
     unit: Literal["minutes", "hours"],
     requested: int,
     max_supported: int,
+    lower_bound_exclusive: bool = False,
+    actual_from_utc: str | None = None,
+    actual_to_utc: str | None = None,
     extra_note: str = "",
 ) -> dict[str, Any]:
     """Build explicit UTC coverage metadata so the agent never confuses missing data with absence."""
     now_str = backend.now()
     now_dt = _dt.datetime.fromisoformat(now_str.replace("Z", "+00:00"))
     delta = (
-        _dt.timedelta(minutes=int(requested))
-        if unit == "minutes"
-        else _dt.timedelta(hours=int(requested))
+        _dt.timedelta(minutes=max(0, int(requested) - 1))
+        if (unit == "minutes" and not lower_bound_exclusive)
+        else (
+            _dt.timedelta(minutes=int(requested))
+            if unit == "minutes"
+            else _dt.timedelta(hours=int(requested))
+        )
     )
     from_str = (now_dt - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
     max_hours = int(round(max_supported / 60)) if unit == "minutes" else int(max_supported)
@@ -146,23 +153,34 @@ def _coverage_window(
         if unit == "minutes"
         else f"{max_supported} hours"
     )
+    bound_desc = (
+        f"strictly after {from_str} and at or before {now_str}"
+        if lower_bound_exclusive
+        else f"{from_str} to {now_str} (inclusive)"
+    )
     note = (
-        f"{tool_name} inspected strictly {from_str} to {now_str} "
+        f"{tool_name} inspected {bound_desc} "
         f"(requested {requested} {unit}; this tool's maximum supported lookback is {limit_desc}). "
         "Other tools may have different limits. Do NOT claim an event or outage did not occur "
         "outside this window."
     )
     if extra_note:
         note = f"{note} {extra_note}"
-    return {
+    meta: dict[str, Any] = {
         "tool": tool_name,
         "from_utc": from_str,
         "to_utc": now_str,
+        "lower_bound_exclusive": bool(lower_bound_exclusive),
         f"requested_{unit}": int(requested),
         f"max_supported_{unit}": int(max_supported),
         "max_supported_hours": max_hours,
         "coverage_note": note,
     }
+    if actual_from_utc is not None:
+        meta["actual_from_utc"] = actual_from_utc
+    if actual_to_utc is not None:
+        meta["actual_to_utc"] = actual_to_utc
+    return meta
 
 
 def register_tools(mcp: FastMCP) -> None:
@@ -226,19 +244,36 @@ def register_tools(mcp: FastMCP) -> None:
         minutes: Annotated[int, Field(ge=1, le=4320)] = 60,
         step_minutes: Annotated[int, Field(ge=1, le=240)] = 1,
     ) -> dict[str, Any]:
-        result = backend.query_metrics(
-            service=service,
-            environment=environment,
-            metric=metric,
-            minutes=minutes,
-            step_minutes=step_minutes,
-        )
+        try:
+            result = backend.query_metrics(
+                service=service,
+                environment=environment,
+                metric=metric,
+                minutes=minutes,
+                step_minutes=step_minutes,
+            )
+        except backend.BackendError as exc:
+            if "No " in str(exc) and " data " in str(exc):
+                raise policies.PolicyViolation(
+                    f"Metric telemetry unavailable for {service} ({environment}, {metric}): {exc} "
+                    "Missing telemetry is NOT evidence of healthy operation or zero errors."
+                ) from None
+            raise
+        except TypeError:
+            raise policies.PolicyViolation(
+                f"Incomplete metric telemetry for {service} ({environment}, {metric}): "
+                "one or more data points in the requested window are missing/null. "
+                "Missing telemetry is NOT evidence of healthy operation or zero errors."
+            ) from None
         compacted = _compact_metric_result(result)
         compacted["coverage_window"] = _coverage_window(
             tool_name="query_metrics",
             unit="minutes",
             requested=minutes,
             max_supported=4320,
+            lower_bound_exclusive=False,
+            actual_from_utc=compacted.get("from"),
+            actual_to_utc=compacted.get("to"),
         )
         return compacted
 
@@ -275,6 +310,7 @@ def register_tools(mcp: FastMCP) -> None:
             unit="minutes",
             requested=minutes,
             max_supported=4320,
+            lower_bound_exclusive=True,
         )
         if truncated:
             wrapped["messages_truncated"] = True
@@ -302,6 +338,7 @@ def register_tools(mcp: FastMCP) -> None:
             unit="hours",
             requested=hours,
             max_supported=96,
+            lower_bound_exclusive=True,
         )
         return wrapped
 
@@ -344,6 +381,7 @@ def register_tools(mcp: FastMCP) -> None:
             unit="hours",
             requested=hours,
             max_supported=96,
+            lower_bound_exclusive=True,
             extra_note="Currently firing alerts are always included regardless of hours.",
         )
         return wrapped
@@ -385,6 +423,7 @@ def register_tools(mcp: FastMCP) -> None:
             unit="hours",
             requested=hours,
             max_supported=96,
+            lower_bound_exclusive=True,
             extra_note="Active (open or mitigated) incidents are always included regardless of hours.",
         )
         return wrapped
@@ -498,7 +537,19 @@ def register_tools(mcp: FastMCP) -> None:
         hours: Annotated[int, Field(ge=1, le=96)] = 24,
     ) -> dict[str, Any]:
         rows = backend.list_approvals(status=status, service=service, hours=hours)
-        return _wrap_untrusted_list(rows, "approvals")
+        wrapped = _wrap_untrusted_list(rows, "approvals")
+        wrapped["coverage_window"] = _coverage_window(
+            tool_name="list_approvals",
+            unit="hours",
+            requested=hours,
+            max_supported=96,
+            lower_bound_exclusive=True,
+            extra_note=(
+                "Only approvals with requested_at strictly after from_utc and at or before "
+                "to_utc are returned. Older approvals are unavailable from this tool."
+            ),
+        )
+        return wrapped
 
     # =======================================================================
     # Policy-guarded mutating tools (8)

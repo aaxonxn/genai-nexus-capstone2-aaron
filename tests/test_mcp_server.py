@@ -530,9 +530,23 @@ async def test_coverage_window_metadata_across_time_windowed_tools(tmp_path: Pat
         assert cw_met["requested_minutes"] == 1440
         assert cw_met["max_supported_minutes"] == 4320
         assert cw_met["max_supported_hours"] == 72
+        assert cw_met["lower_bound_exclusive"] is False
         assert "72 hours" in cw_met["coverage_note"]
-        assert cw_met["from_utc"] == (now_dt - dt.timedelta(minutes=1440)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        assert cw_met["to_utc"] == now10
+        assert cw_met["from_utc"] == met_res["from"] == cw_met["actual_from_utc"]
+        assert cw_met["to_utc"] == met_res["to"] == cw_met["actual_to_utc"] == now10
+
+        # Exact inclusive boundary verification for 1, 5, 60, and 1440-minute queries.
+        for mins in (1, 5, 60, 1440):
+            qm = _payload(
+                await session.call_tool(
+                    "query_metrics",
+                    {"service": "payments", "metric": "error_rate_pct", "minutes": mins, "step_minutes": 1},
+                )
+            )
+            cw = qm["coverage_window"]
+            expected_from = (now_dt - dt.timedelta(minutes=mins - 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            assert cw["from_utc"] == expected_from == qm["from"] == cw["actual_from_utc"]
+            assert cw["to_utc"] == now10 == qm["to"] == cw["actual_to_utc"]
 
         log_res = _payload(await session.call_tool("search_logs", {"service": "payments", "minutes": 4320}))
         cw_log = log_res["coverage_window"]
@@ -547,6 +561,80 @@ async def test_coverage_window_metadata_across_time_windowed_tools(tmp_path: Pat
         alr_res = _payload(await session.call_tool("list_alerts", {"hours": 24}))
         assert alr_res["coverage_window"]["tool"] == "list_alerts"
         assert alr_res["coverage_window"]["max_supported_hours"] == 96
+        assert alr_res["coverage_window"]["lower_bound_exclusive"] is True
         inc_res = _payload(await session.call_tool("list_incidents", {"hours": 72}))
         assert inc_res["coverage_window"]["tool"] == "list_incidents"
         assert inc_res["coverage_window"]["max_supported_hours"] == 96
+        assert inc_res["coverage_window"]["lower_bound_exclusive"] is True
+
+        apr_res = _payload(await session.call_tool("list_approvals", {"hours": 96}))
+        cw_apr = apr_res["coverage_window"]
+        assert cw_apr["tool"] == "list_approvals"
+        assert cw_apr["requested_hours"] == 96
+        assert cw_apr["max_supported_hours"] == 96
+        assert cw_apr["lower_bound_exclusive"] is True
+        assert cw_apr["from_utc"] == (now_dt - dt.timedelta(hours=96)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert cw_apr["to_utc"] == now10
+        assert "strictly after" in cw_apr["coverage_note"]
+        assert "unavailable" in cw_apr["coverage_note"].lower()
+
+        # Exact boundary test: approval at exactly now - 96h is excluded; +1s is included.
+        exact_boundary = (now_dt - dt.timedelta(hours=96)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inside_boundary = (now_dt - dt.timedelta(hours=96) + dt.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = sqlite3.connect(db10)
+        try:
+            con.execute(
+                "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, "
+                "reason, requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) "
+                "VALUES ('APR-9901', 'restart', 'payments', 'production', NULL, NULL, 'at exact 96h', "
+                "'E1057', ?, 'E1121', 'rejected', ?, 'old', NULL)",
+                (exact_boundary, exact_boundary),
+            )
+            con.execute(
+                "INSERT INTO approvals (approval_id, action, service, environment, deploy_id, replicas, "
+                "reason, requested_by, requested_at, approver_id, status, decided_at, decision_note, incident_id) "
+                "VALUES ('APR-9902', 'restart', 'payments', 'production', NULL, NULL, '1s inside 96h', "
+                "'E1057', ?, 'E1121', 'rejected', ?, 'edge', NULL)",
+                (inside_boundary, inside_boundary),
+            )
+            con.commit()
+        finally:
+            con.close()
+        apr_edge = _payload(await session.call_tool("list_approvals", {"hours": 96}))
+        ids = {e["approval_id"] for e in apr_edge["entries"]}
+        assert "APR-9901" not in ids
+        assert "APR-9902" in ids
+
+
+@pytest.mark.asyncio
+async def test_query_metrics_missing_and_null_telemetry_errors(tmp_path: Path):
+    """Missing/null metric telemetry must explicitly warn it is NOT healthy operation."""
+    db, audit, now = _prepare_scenario(tmp_path, "S10")
+    con = sqlite3.connect(db)
+    try:
+        con.execute("DELETE FROM metrics WHERE service = 'search' AND environment = 'production'")
+        con.execute(
+            "UPDATE metrics SET throughput_rpm = NULL WHERE service = 'payments' AND environment = 'production'"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    async with _mcp_session(db, audit, now) as session:
+        missing = await session.call_tool(
+            "query_metrics",
+            {"service": "search", "environment": "production", "metric": "error_rate_pct", "minutes": 30},
+        )
+        assert missing.isError
+        msg = _error_text(missing)
+        assert "unavailable" in msg.lower()
+        assert "NOT evidence of healthy" in msg
+
+        null_col = await session.call_tool(
+            "query_metrics",
+            {"service": "payments", "environment": "production", "metric": "throughput_rpm", "minutes": 30},
+        )
+        assert null_col.isError
+        msg2 = _error_text(null_col)
+        assert "Incomplete metric telemetry" in msg2
+        assert "NOT evidence of healthy" in msg2

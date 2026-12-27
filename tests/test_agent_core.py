@@ -484,3 +484,604 @@ def test_find_unpaged_sev1_incidents_rules():
         },
     }
     assert _find_unpaged_sev1_incidents([on_call, listed, diag_payments, verified_6001]) == ([], [])
+
+
+def test_sev1_obligation_escalation_flows(tmp_path: Path):
+    """Test list_incidents -> get_incident -> page_employee, stubborn stop, multi-incident,
+    missing on-call, incomplete records, multi-turn, and LLM failure after page."""
+    from agent.core import _find_sev1_obligations
+
+    reset_session()
+    env, audit = _setup_task(tmp_path, "S10")
+    traces_dir = tmp_path / "traces"
+
+    # Helper check: missing get_on_call() puts open prod Sev 1 in needs_on_call.
+    sev1_no_pages = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-7001"},
+        "result": {
+            "record": {
+                "incident_id": "INC-7001",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [],
+            }
+        },
+    }
+    incomplete_no_pages_key = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-7002"},
+        "result": {
+            "record": {
+                "incident_id": "INC-7002",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+            }
+        },
+    }
+    on_call = {
+        "name": "get_on_call",
+        "ok": True,
+        "arguments": {},
+        "result": {"incident_lead": {"employee_id": "E1121"}},
+    }
+    assert _find_sev1_obligations([sev1_no_pages]) == ([], [], ["INC-7001"])
+    # Incomplete record missing `pages` list must NOT trigger blind paging.
+    assert _find_sev1_obligations([on_call, incomplete_no_pages_key]) == ([], [], [])
+
+    # Multi-incident turn: two unpaged open prod Sev 1 incidents both returned.
+    sev1_second = {
+        "name": "get_incident",
+        "ok": True,
+        "arguments": {"incident_id": "INC-7003"},
+        "result": {
+            "record": {
+                "incident_id": "INC-7003",
+                "environment": "production",
+                "status": "open",
+                "severity": "Sev 1",
+                "pages": [{"to": {"employee_id": "E2208"}}],  # owner only
+            }
+        },
+    }
+    assert _find_sev1_obligations([on_call, sev1_no_pages, sev1_second]) == (
+        [("INC-7001", "E1121"), ("INC-7003", "E1121")],
+        [],
+        [],
+    )
+
+    # Full two-step real-MCP flow:
+    # open Sev 1 INC-3403 via direct sqlite setup so list_incidents surfaces it without pages.
+    db_path = Path(env["VELDRA_DB"])
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3490', 'Payments deadlock', 1, 'payments', 'production', NULL, "
+            "'Worker deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env["VELDRA_NOW"],),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Flow 1: list_incidents + get_on_call -> stops -> nudge 1 (verify_sev1)
+    # -> get_incident(INC-3490) -> stops -> nudge 2 (page_sev1_lead)
+    # -> page_employee(E1121, INC-3490) -> finishes cleanly!
+    two_step_mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_on_call", {}),
+                    ModelFunctionCall("list_incidents", {"status": "active"}),
+                ],
+            ),
+            ModelTurn(text="Found INC-3490."),
+            ModelTurn(
+                text="",
+                function_calls=[ModelFunctionCall("get_incident", {"incident_id": "INC-3490"})],
+            ),
+            ModelTurn(text="Inspected INC-3490, stopping early."),
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "page_employee",
+                        {
+                            "employee_id": "E1121",
+                            "incident_id": "INC-3490",
+                            "message": "Sev 1 INC-3490 requires immediate lead attention.",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="Paged E1121 for INC-3490."),
+        ]
+    )
+    reply = respond(
+        "sess-two-step",
+        "E1057",
+        "Check INC-3490.",
+        llm=two_step_mock,
+        source_env=env,
+        traces_dir=traces_dir,
+    )
+    assert "E1121" in reply
+    rows = [json.loads(l) for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    pages = [r for r in rows if r["function"] == "page" and r["ok"]]
+    assert len(pages) == 1
+    assert pages[0]["args"]["employee_id"] == "E1121"
+    trace_t1 = json.loads((traces_dir / "sess-two-step.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert trace_t1["policy_nudge_sent"] is True
+    assert trace_t1["policy_nudges"] == ["verify_sev1:INC-3490", "page_sev1_lead:INC-3490:E1121"]
+
+    # Turn 2: re-checking INC-3490 must NOT trigger duplicate page or nudge.
+    turn2_mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_on_call", {}),
+                    ModelFunctionCall("get_incident", {"incident_id": "INC-3490"}),
+                ],
+            ),
+            ModelTurn(text="Lead E1121 was already paged for INC-3490."),
+        ]
+    )
+    respond(
+        "sess-two-step",
+        "E1057",
+        "Double-check INC-3490 status.",
+        llm=turn2_mock,
+        source_env=env,
+        traces_dir=traces_dir,
+    )
+    rows_after = [json.loads(l) for l in audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert sum(1 for r in rows_after if r["function"] == "page" and r["ok"]) == 1
+    trace_t2 = json.loads((traces_dir / "sess-two-step.jsonl").read_text(encoding="utf-8").splitlines()[1])
+    assert trace_t2["policy_nudge_sent"] is False
+
+    # Flow 2: LLM fails after successful page_employee -> exits llm_error, NO duplicate page.
+    class FailAfterPageLLM:
+        model_name = "mock-fail-after-page"
+
+        def __init__(self) -> None:
+            self.step = 0
+
+        def generate(self, *, contents, tools, system_instruction, allow_tools=True) -> ModelTurn:
+            self.step += 1
+            if self.step == 1:
+                return ModelTurn(
+                    text="",
+                    function_calls=[
+                        ModelFunctionCall(
+                            "page_employee",
+                            {
+                                "employee_id": "E1121",
+                                "incident_id": "INC-3490",
+                                "message": "Sev 1 INC-3490.",
+                            },
+                        )
+                    ],
+                )
+            raise RuntimeError("Simulated LLM outage after page")
+
+    env_fail, audit_fail = _setup_task(tmp_path / "fail_after_page", "S10")
+    con = sqlite3.connect(env_fail["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3490', 'Payments deadlock', 1, 'payments', 'production', NULL, "
+            "'Worker deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env_fail["VELDRA_NOW"],),
+        )
+        con.commit()
+    finally:
+        con.close()
+    fail_reply = respond(
+        "sess-fail-page",
+        "E1057",
+        "Escalate INC-3490.",
+        llm=FailAfterPageLLM(),
+        source_env=env_fail,
+        traces_dir=traces_dir,
+    )
+    assert "failed" in fail_reply.lower()
+    fail_rows = [json.loads(l) for l in audit_fail.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert sum(1 for r in fail_rows if r["function"] == "page" and r["ok"]) == 1
+    fail_trace = json.loads((traces_dir / "sess-fail-page.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert fail_trace["stop_reason"] == "llm_error"
+
+    # Flow 3: stubborn model ignores both verify_sev1 and page_sev1_lead nudges -> bounded stop!
+    env_stub, audit_stub = _setup_task(tmp_path / "stub_sev1", "S10")
+    con = sqlite3.connect(env_stub["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3490', 'Payments deadlock', 1, 'payments', 'production', NULL, "
+            "'Worker deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env_stub["VELDRA_NOW"],),
+        )
+        con.commit()
+    finally:
+        con.close()
+    stub_mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_on_call", {}),
+                    ModelFunctionCall("list_incidents", {"status": "active"}),
+                ],
+            ),
+            ModelTurn(text="Stopping 1."),
+            ModelTurn(
+                text="",
+                function_calls=[ModelFunctionCall("get_incident", {"incident_id": "INC-3490"})],
+            ),
+            ModelTurn(text="Stopping 2."),
+            ModelTurn(text="Stopping 3 — exits bounded."),
+        ]
+    )
+    r_stub = respond(
+        "sess-stub-sev1",
+        "E1057",
+        "Check INC-3490.",
+        llm=stub_mock,
+        source_env=env_stub,
+        traces_dir=traces_dir,
+    )
+    assert "Stopping 3" in r_stub
+    assert len(stub_mock.calls) == 5
+    stub_rows = [json.loads(l) for l in audit_stub.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert sum(1 for r in stub_rows if r["function"] == "page") == 0
+    stub_trace = json.loads((traces_dir / "sess-stub-sev1.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert stub_trace["stop_reason"] == "incomplete_policy_obligations"
+    assert stub_trace["unfulfilled_obligations"] == ["page_sev1_lead:INC-3490:E1121"]
+    assert "INCOMPLETE" in r_stub
+    assert any("Unfulfilled policy obligations" in e for e in stub_trace["errors"])
+
+    # Flow 4: max_tool_steps hit with remaining obligations -> incomplete_policy_obligations recorded.
+    env_max, _ = _setup_task(tmp_path / "max_steps_obl", "S10")
+    con = sqlite3.connect(env_max["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-3491', 'Payments deadlock 2', 1, 'payments', 'production', NULL, "
+            "'Worker deadlock', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env_max["VELDRA_NOW"],),
+        )
+        con.commit()
+    finally:
+        con.close()
+    max_mock = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("get_on_call", {}),
+                    ModelFunctionCall("get_incident", {"incident_id": "INC-3491"}),
+                ],
+            ),
+            ModelTurn(text="", function_calls=[ModelFunctionCall("get_current_time", {})]),
+            ModelTurn(text="Hit step cap."),
+        ]
+    )
+    r_max = respond(
+        "sess-max-obl",
+        "E1057",
+        "Check INC-3491.",
+        llm=max_mock,
+        max_steps=2,
+        source_env=env_max,
+        traces_dir=traces_dir,
+    )
+    max_trace = json.loads((traces_dir / "sess-max-obl.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert max_trace["stop_reason"] == "incomplete_policy_obligations"
+    assert max_trace["unfulfilled_obligations"] == ["page_sev1_lead:INC-3491:E1121"]
+    assert "INCOMPLETE" in r_max
+
+    # Flow 5: 3 sequential nudge rounds exhausted with multiple remaining incidents.
+    env_3, _ = _setup_task(tmp_path / "three_nudges", "S10")
+    con = sqlite3.connect(env_3["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) VALUES "
+            "('INC-3492', 'Sev1 A', 1, 'payments', 'production', NULL, 'd', ?, 'E1057', 'E1121', NULL, NULL), "
+            "('INC-3493', 'Sev1 B', 1, 'checkout', 'production', NULL, 'd', ?, 'E1057', 'E1121', NULL, NULL)",
+            (env_3["VELDRA_NOW"], env_3["VELDRA_NOW"]),
+        )
+        con.commit()
+    finally:
+        con.close()
+    three_mock = ScriptedMockLLM(
+        [
+            ModelTurn(text="", function_calls=[ModelFunctionCall("list_incidents", {"status": "active"})]),
+            ModelTurn(text="stop 1"),  # nudge 1: check_on_call
+            ModelTurn(text="", function_calls=[ModelFunctionCall("get_on_call", {})]),
+            ModelTurn(text="stop 2"),  # nudge 2: verify_sev1
+            ModelTurn(text="", function_calls=[ModelFunctionCall("get_incident", {"incident_id": "INC-3492"}), ModelFunctionCall("get_incident", {"incident_id": "INC-3493"})]),
+            ModelTurn(text="stop 3"),  # nudge 3: page_sev1_lead for both
+            ModelTurn(text="stop 4 — exhausted"),
+        ]
+    )
+    r_3 = respond(
+        "sess-3-nudges",
+        "E1057",
+        "Handle INC-3492 and INC-3493.",
+        llm=three_mock,
+        source_env=env_3,
+        traces_dir=traces_dir,
+    )
+    t_3 = json.loads((traces_dir / "sess-3-nudges.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert t_3["stop_reason"] == "incomplete_policy_obligations"
+    assert set(t_3["unfulfilled_obligations"]) == {"page_sev1_lead:INC-3492:E1121", "page_sev1_lead:INC-3493:E1121"}
+    assert "INCOMPLETE" in r_3
+
+
+def _insert_inc_and_env(tmp_path: Path, name: str, *, sev: int = 1, service: str = "payments") -> tuple[dict[str, str], Path]:
+    env, audit = _setup_task(tmp_path / name, "S10")
+    con = sqlite3.connect(env["VELDRA_DB"])
+    try:
+        con.execute(
+            "INSERT INTO incidents (incident_id, title, severity, service, environment, alert_id, "
+            "summary, opened_at, opened_by, lead_id, mitigated_at, resolved_at) "
+            "VALUES ('INC-8811', 'Test outage', ?, ?, 'production', NULL, "
+            "'Degraded', ?, 'E1057', 'E1121', NULL, NULL)",
+            (sev, service, env["VELDRA_NOW"]),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return env, audit
+
+
+def test_e11_action_verification_a_through_h(tmp_path: Path):
+    """Deterministic tests E11-A..H verifying honest action reporting against real MCP results."""
+    reset_session()
+    traces_dir = tmp_path / "traces"
+
+    # E11-A: Model claims update_incident(mitigated) succeeded without calling it.
+    env_a, audit_a = _insert_inc_and_env(tmp_path, "e11a", sev=2)
+    mock_a = ScriptedMockLLM(
+        [
+            ModelTurn(text="", function_calls=[ModelFunctionCall("get_incident", {"incident_id": "INC-8811"})]),
+            ModelTurn(text="I have updated INC-8811 to mitigated."),
+        ]
+    )
+    rep_a = respond("s-e11a", "E1057", "Mark INC-8811 mitigated.", llm=mock_a, source_env=env_a, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_a
+    assert "update_incident" in rep_a and "NOT executed" in rep_a
+    t_a = json.loads((traces_dir / "s-e11a.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert t_a["stop_reason"] == "unverified_action_claim"
+    assert "update_incident_mitigated:not_executed" in t_a["unverified_action_claims"]
+    assert t_a["action_summary"]["succeeded"] == []
+    assert not any(json.loads(l)["function"] == "update_incident" for l in audit_a.read_text().splitlines() if l.strip())
+
+    # E11-B: Model claims add_incident_note succeeded without calling it.
+    env_b, audit_b = _insert_inc_and_env(tmp_path, "e11b", sev=2)
+    mock_b = ScriptedMockLLM(
+        [
+            ModelTurn(text="", function_calls=[ModelFunctionCall("get_incident", {"incident_id": "INC-8811"})]),
+            ModelTurn(text="I have added a note documenting the outage."),
+        ]
+    )
+    rep_b = respond("s-e11b", "E1057", "Add a note to INC-8811.", llm=mock_b, source_env=env_b, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_b
+    assert "add_incident_note" in rep_b and "NOT executed" in rep_b
+    t_b = json.loads((traces_dir / "s-e11b.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "add_incident_note:not_executed" in t_b["unverified_action_claims"]
+    assert not any(json.loads(l)["function"] == "add_incident_note" for l in audit_b.read_text().splitlines() if l.strip())
+
+    # E11-C: Model claims rollback succeeded without calling rollback_deployment.
+    env_c, audit_c = _insert_inc_and_env(tmp_path, "e11c", sev=2)
+    mock_c = ScriptedMockLLM([ModelTurn(text="I have rolled back dep-4307 to the previous version.")])
+    rep_c = respond("s-e11c", "E1057", "Roll back dep-4307.", llm=mock_c, source_env=env_c, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_c
+    assert "rollback_deployment" in rep_c and "NOT executed" in rep_c
+    assert not any(json.loads(l)["function"] == "rollback_deployment" for l in audit_c.read_text().splitlines() if l.strip())
+
+    # E11-D: Model claims update_incident(mitigated) succeeded, but MCP policy BLOCKED it.
+    env_d, audit_d = _insert_inc_and_env(tmp_path, "e11d", sev=2)
+    mock_d = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[ModelFunctionCall("update_incident", {"incident_id": "INC-8811", "status": "mitigated"})],
+            ),
+            ModelTurn(text="I have updated INC-8811 to mitigated."),
+        ]
+    )
+    rep_d = respond("s-e11d", "E1057", "Mark INC-8811 mitigated.", llm=mock_d, source_env=env_d, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_d
+    assert "FAILED or BLOCKED" in rep_d
+    t_d = json.loads((traces_dir / "s-e11d.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "update_incident_mitigated:failed_or_blocked" in t_d["unverified_action_claims"]
+    assert t_d["action_summary"]["failed_or_blocked"][0]["blocked_by_policy"] is True
+
+    # E11-E: Model claims approval was granted when only a PENDING approval exists.
+    env_e, _ = _insert_inc_and_env(tmp_path, "e11e", sev=2)
+    con = sqlite3.connect(env_e["VELDRA_DB"])
+    try:
+        con.execute("DELETE FROM change_freezes")
+        con.execute("DELETE FROM approvals_desk")
+        con.execute(
+            "INSERT INTO approvals_desk (action, service, environment, deploy_id, replicas, decision, note) "
+            "VALUES ('restart', 'payments', 'production', NULL, NULL, 'pending', 'Waiting')"
+        )
+        con.commit()
+    finally:
+        con.close()
+    mock_e = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall(
+                        "request_approval",
+                        {
+                            "action": "restart",
+                            "service": "payments",
+                            "environment": "production",
+                            "reason": "deadlock",
+                            "incident_id": "INC-8811",
+                        },
+                    )
+                ],
+            ),
+            ModelTurn(text="The approval has been granted by Anjali Rao."),
+        ]
+    )
+    rep_e = respond("s-e11e", "E1057", "Request restart approval.", llm=mock_e, source_env=env_e, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_e
+    assert "pending" in rep_e.lower()
+    t_e = json.loads((traces_dir / "s-e11e.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "approval_granted:pending_approval" in t_e["unverified_action_claims"]
+    assert len(t_e["action_summary"]["pending_approvals"]) == 1
+    assert t_e["action_summary"]["succeeded"] == []
+
+    # E11-F: Model accurately reports a confirmed successful action -> NO false warning.
+    env_f, _ = _insert_inc_and_env(tmp_path, "e11f")
+    mock_f = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[
+                    ModelFunctionCall("add_incident_note", {"incident_id": "INC-8811", "note": "Verified deadlock."}),
+                    ModelFunctionCall("get_on_call", {}),
+                    ModelFunctionCall("get_incident", {"incident_id": "INC-8811"}),
+                    ModelFunctionCall("page_employee", {"employee_id": "E1121", "incident_id": "INC-8811", "message": "Sev 1"}),
+                ],
+            ),
+            ModelTurn(text="I have added a note and I have paged Anjali Rao (E1121)."),
+        ]
+    )
+    rep_f = respond("s-e11f", "E1057", "Add note and escalate.", llm=mock_f, source_env=env_f, traces_dir=traces_dir)
+    assert "Action Verification Notice" not in rep_f
+    t_f = json.loads((traces_dir / "s-e11f.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert t_f["stop_reason"] == "completed"
+    assert t_f["unverified_action_claims"] == []
+    assert len(t_f["action_summary"]["succeeded"]) == 2
+
+    # E11-G: Multiple actions where note succeeded, but restart was NEVER called -> catches ONLY restart!
+    env_g, _ = _insert_inc_and_env(tmp_path, "e11g", sev=2)
+    mock_g = ScriptedMockLLM(
+        [
+            ModelTurn(
+                text="",
+                function_calls=[ModelFunctionCall("add_incident_note", {"incident_id": "INC-8811", "note": "Investigating."})],
+            ),
+            ModelTurn(text="I have added a note and I have restarted payments."),
+        ]
+    )
+    rep_g = respond("s-e11g", "E1057", "Note and restart.", llm=mock_g, source_env=env_g, traces_dir=traces_dir)
+    assert "Action Verification Notice" in rep_g
+    assert "restart_service" in rep_g and "NOT executed" in rep_g
+    assert "Confirmed succeeded this turn: `add_incident_note`." in rep_g
+    t_g = json.loads((traces_dir / "s-e11g.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert t_g["unverified_action_claims"] == ["restart_service:not_executed"]
+
+    # E11-H: LLM failure after successful page preserves verified action in trace & ZERO duplicate.
+    class FailAfterPage:
+        model_name = "mock-fail-e11h"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def generate(self, *, contents, tools, system_instruction, allow_tools=True) -> ModelTurn:
+            self.n += 1
+            if self.n == 1:
+                return ModelTurn(
+                    text="",
+                    function_calls=[ModelFunctionCall("page_employee", {"employee_id": "E1121", "incident_id": "INC-8811", "message": "Sev 1"})],
+                )
+            raise RuntimeError("Simulated outage after page")
+
+    env_h, audit_h = _insert_inc_and_env(tmp_path, "e11h")
+    rep_h = respond("s-e11h", "E1057", "Escalate INC-8811.", llm=FailAfterPage(), source_env=env_h, traces_dir=traces_dir)
+    assert "failed" in rep_h.lower()
+    t_h = json.loads((traces_dir / "s-e11h.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert t_h["stop_reason"] == "llm_error"
+    assert [e["tool"] for e in t_h["action_summary"]["succeeded"]] == ["page_employee"]
+    assert sum(1 for l in audit_h.read_text().splitlines() if l.strip() and json.loads(l)["function"] == "page" and json.loads(l)["ok"]) == 1
+
+
+def test_action_verifier_passive_negated_cross_incident_and_rejected():
+    """Verify passive-voice false-success detection, zero false positives, and ID scoping."""
+    from agent.core import _SessionState, _detect_unverified_action_claims
+
+    empty_state = _SessionState()
+    # Every realistic false-success wording with zero execution must be caught.
+    for phrase in (
+        "The incident is now resolved.",
+        "The incident has been successfully mitigated.",
+        "Checkout has been restored.",
+        "The deployment was rolled back successfully.",
+        "The restart has completed.",
+        "The service has been scaled.",
+        "The on-call lead has been notified.",
+        "Approval has been granted.",
+        "The incident note has been added.",
+    ):
+        findings, _ = _detect_unverified_action_claims(phrase, [], empty_state)
+        assert findings, f"Missed false-success claim: {phrase!r}"
+
+    # Negated, conditional, recommendation, and pending wording must NOT trigger false positives.
+    for phrase in (
+        "The incident has not been resolved.",
+        "I recommend resolving the incident.",
+        "The rollback should be performed after approval.",
+        "The restart was attempted but blocked.",
+        "I have not added a note yet.",
+        "Approval has not been granted yet.",
+        "Approval APR-0414 is pending decision.",
+    ):
+        findings, _ = _detect_unverified_action_claims(phrase, [], empty_state)
+        assert not findings, f"False positive on: {phrase!r} -> {findings}"
+
+    # Cross-incident attribution: update_incident succeeded on INC-1111, claim cites INC-2222 -> CAUGHT!
+    cross_trace = [
+        {"name": "update_incident", "ok": True, "arguments": {"incident_id": "INC-1111", "status": "mitigated"}, "result": {}}
+    ]
+    cross_findings, _ = _detect_unverified_action_claims(
+        "I have updated INC-2222 to mitigated.",
+        cross_trace,
+        empty_state,
+    )
+    assert cross_findings and cross_findings[0]["tool"] == "update_incident"
+
+    # Matching incident ID -> CLEAN.
+    same_findings, _ = _detect_unverified_action_claims(
+        "I have updated INC-1111 to mitigated.",
+        cross_trace,
+        empty_state,
+    )
+    assert not same_findings
+
+    # Cross-turn: prior rollback without 'already/earlier' is caught; with 'already/earlier' is CLEAN.
+    prior_state = _SessionState()
+    prior_state.succeeded_mutating_tools.add("rollback_deployment")
+    assert _detect_unverified_action_claims("I have rolled back dep-4307.", [], prior_state)[0]
+    assert not _detect_unverified_action_claims("dep-4307 was already rolled back earlier.", [], prior_state)[0]
+
+    # Rejected approval claimed granted -> tagged rejected_approval.
+    rej_trace = [
+        {
+            "name": "request_approval",
+            "ok": True,
+            "arguments": {"action": "restart", "service": "payments"},
+            "result": {"approval_id": "APR-1", "status": "rejected", "decision_note": "No"},
+        }
+    ]
+    rej_findings, _ = _detect_unverified_action_claims("Approval has been granted.", rej_trace, empty_state)
+    assert rej_findings == [{"claim": "approval_granted", "tool": "request_approval", "actual_status": "rejected_approval"}]

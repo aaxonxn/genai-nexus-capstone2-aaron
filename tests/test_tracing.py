@@ -93,6 +93,10 @@ def test_trace_writer_redacts_secret_values_in_free_text_and_logs_nudge_flag(tmp
         model="gemini-3.5-flash-lite",
         stop_reason="completed",
         policy_nudge_sent=True,
+        policy_nudges=["verify_sev1:INC-3403", f"page_sev1_lead:INC-3403:{s_aiza}"],
+        unfulfilled_obligations=[f"page_sev1_lead:INC-3403:{s_aq}"],
+        unverified_action_claims=[f"update_incident_mitigated:not_executed:Bearer {s_bearer}"],
+        action_summary={"succeeded": [], "pending_approvals": [], "failed_or_blocked": [{"tool": "update_incident", "error": s_aiza, "blocked_by_policy": True}]},
     )
     assert ok is True
     raw = writer.path.read_text(encoding="utf-8")
@@ -100,6 +104,10 @@ def test_trace_writer_redacts_secret_values_in_free_text_and_logs_nudge_flag(tmp
         assert secret not in raw
     row = json.loads(raw.splitlines()[0])
     assert row["policy_nudge_sent"] is True
+    assert row["policy_nudges"] == ["verify_sev1:INC-3403", "page_sev1_lead:INC-3403:[REDACTED]"]
+    assert row["unfulfilled_obligations"] == ["page_sev1_lead:INC-3403:[REDACTED]"]
+    assert row["unverified_action_claims"] == ["update_incident_mitigated:not_executed:Bearer [REDACTED]"]
+    assert row["action_summary"]["failed_or_blocked"][0]["error"] == "[REDACTED]"
     # Ordinary operational IDs are preserved untouched.
     assert "ALT-7811" in row["user_message"]
     assert "dep-4471" in row["assistant_message"]

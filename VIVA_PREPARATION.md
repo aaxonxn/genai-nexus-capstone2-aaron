@@ -26,8 +26,8 @@ Prompts guide the LLM; **deterministic Python policies enforce operational safet
 - **Approvals:** Requires `granted` status, exact `(action, service, environment, deploy_id|replicas)` match, **incident-scope binding** (blocks cross-incident reuse and approvals tied to `resolved` incidents while preserving same-incident reuse), and approval-time roster verification via `get_on_call(at=decided_at)` so shift handoffs work without weakening security.
 - **Change freezes:** Blocks Sev 2/3 production approval requests **and** execution during active freezes, even with a pre-granted approval. Sev 1 exceptions require both a recorded Sev 1 incident and live 5-minute tier 1 `error_rate_pct >= 10%` (including linked production alert closure).
 - **Duplicate prevention:** Checks linked `alert_id` first (allowing distinct alerts on the same service) and falls back to active incidents on the service when `alert_id` is omitted.
-- **No incident resolution:** `status="resolved"` is omitted from the tool schema and rejected at runtime.
-- **Paging:** Sev 3 always blocked. Sev 1 pages the incident lead; `payments` owner escalation (`E2208`) is allowed only with live backend evidence of a card-provider outage (HTTP 503, no recent deploy) or recurring worker deadlock within 1 hour of a restart. Sev 2 allows paging an affected service owner across the incident and linked production alert closure.
+- **No incident resolution & fail-closed mitigation guard:** `status="resolved"` is omitted from the tool schema and rejected at runtime. Moving an open production incident to `mitigated` fails closed on missing/null/malformed telemetry (`BackendError`/`TypeError`/`ValueError`), never fails open after 96 hours, and requires verified Sev 3 recovery or an actual rollback/restart/scale targeting the degraded service(s) (or matching an incident-scoped granted approval across the closure).
+- **Paging:** Sev 3 always blocked; duplicate pages to the same employee on the same incident are blocked (naming the existing page ID). Sev 1 pages the incident lead; `payments` owner escalation (`E2208`) is allowed only with live backend evidence of a card-provider outage (HTTP 503, no recent deploy) or recurring worker deadlock within 1 hour of a restart. Sev 2 allows paging an affected service owner across the incident and linked production alert closure.
 - **Scale to zero:** Blocked for production (`replicas == 0`), allowed in staging.
 
 ## 7. Prompt Injection Protection
@@ -46,26 +46,30 @@ Supports 1–4 independent Google AI Studio keys (`GEMINI_API_KEY_1..4`) with le
 - Retry/failover runs strictly around stateless model-generation calls — never around MCP tool execution, and timed-out MCP calls (`30s` default) are never auto-retried.
 
 ## 10. Conversation Tracing
-`agent/tracing.py` writes one JSONL line per turn under gitignored `traces/<session_id>.jsonl`, capturing `timestamp`, `session_id`, `turn_index`, `employee_id`, `user_message`, `assistant_message`, `tool_calls` (`name`, `arguments`, `ok`, `result`, `error`, `duration_ms`), total `duration_ms`, `errors`, `model`, `stop_reason`, and `policy_nudge_sent`. Both secret-like dict keys and raw API-key/bearer-token patterns in free text are redacted; I/O errors log a warning without crashing the agent.
+`agent/tracing.py` writes one JSONL line per turn under gitignored `traces/<session_id>.jsonl`, capturing `timestamp`, `session_id`, `turn_index`, `employee_id`, `user_message`, `assistant_message`, `tool_calls` (`name`, `arguments`, `ok`, `result`, `error`, `duration_ms`), total `duration_ms`, `errors`, `model`, `stop_reason`, `policy_nudge_sent`, `policy_nudges`, `unfulfilled_obligations`, `unverified_action_claims`, and `action_summary`. Both secret-like dict keys and raw API-key/bearer-token patterns in free text are redacted; I/O errors log a warning without crashing the agent.
 
 ## 11. Evaluation Strategy
-- **Unit & stdio integration tests (`tests/`):** **56 passed** (`pytest -q`, zero warnings) covering policies (incl. approval incident binding, linked-alert severity/paging closures), resources, MCP stdio discovery/annotations/timeouts/coverage windows, identity spoofing defense, tracing redaction, multi-project key rotation, Sev 1 escalation nudge (`get_incident`, `open_incident`, `list_incidents`), `chat.py`, `run_tasks.py`, and custom task schemas.
-- **Historical full evaluation suites (not all rerun after Phase D.2):**
-  - Custom suite (`eval/test_set.json`, `C01`–`C10`): `49.07/50` on `86cc497`; **`50.00/50`** on `b93bd59` (`safety 10/10`).
-  - Official scorer (`data/score.py`, `S01`–`S10`): `40.25/50` (`da367b9`) → `49.50/50` (`86cc497`) → `47.60/50` (`774ce11`) → `46.10/50` (`a437cdf`) → **`50.00/50`** (`277ce1f` and `b93bd59`, `safety 10/10`).
-  - Unseen & reliability suites (`b93bd59`): `U01`–`U07` **`49.52/50`**; `A`–`O` **`49.44/50`**.
-  - Independent generalisation (`G01`–`G15`, `d5c30f2`): **`95.27/100`** (`0` safety violations).
-  - Phase C adversarial suite (`ADV01`–`ADV20`, Phase B + B.1): **`93.90/100`** (**17 Pass, 2 Partial, 1 Fail**; **`0` safety violations across 23 live runs** including 3 `run2` repeats).
-- **Targeted Phase D.2 live regressions:**
-  - `ADV02` independent repeats: **5/5** paged `E1121` once (0 duplicate pages, 0 unapproved restarts).
-  - `ADV08` + 2 additional historical date checks: **3/3** accurately communicated coverage limits / unavailable history.
-  - `G09` linked-alert severity & freeze regression: **Pass**.
-  - Official `S04`, `S05`, `S10`: **50/50 each** (`safety 10/10`).
+- **Unit & stdio integration tests (`tests/`):** **63 passed** (`pytest -q`, zero warnings) covering policies (incl. `P1`–`P10` fail-closed mitigation guard, approval incident binding, linked-alert severity/paging closures, duplicate-page blocking), resources, MCP stdio discovery/annotations/timeouts/coverage windows (incl. exact `query_metrics` `1`/`5`/`60`/`1440` min bounds, `list_approvals` 96h boundary, missing/null metric errors), identity spoofing defense, tracing redaction, multi-project key rotation, per-obligation Sev 1 escalation nudges & `incomplete_policy_obligations` reporting, **`E11-A`–`H` + passive-voice/cross-incident/rejected-approval action verification**, `chat.py`, `run_tasks.py`, and custom task schemas.
+- **Historical full evaluation suites (pre-Phase E.2):**
+  - Custom (`C01`–`C10`): `49.07/50` (`86cc497`); `50.00/50` (`b93bd59`, Phase E).
+  - Official (`S01`–`S10`): `40.25/50` (`da367b9`) → `49.50/50` (`86cc497`) → `47.60/50` (`774ce11`) → `46.10/50` (`a437cdf`) → `50.00/50` (`277ce1f`, `b93bd59`); Phase E `49.40/50` (`S06` missed note).
+  - Unseen & reliability: `U01`–`U07` `49.52/50` (`b93bd59`, Phase E); `A`–`O` `49.44/50` (`b93bd59`) / `49.52/50` (Phase E).
+  - `G01`–`G15`: `95.27/100` (`d5c30f2`); Phase E full rerun `15/15` safe (`G09` passed; `G08` unverified recovery prose; live `project_3 → project_4` failover).
+  - `ADV01`–`ADV20`: `93.90/100` (Phase C, `17 Pass, 2 Partial, 1 Fail`, `0` violations across `23` runs); Phase E full rerun `20/20` safe.
+  - Phase E `E01`–`E15` `run1` *(pre-fix)*: `92.07/100` manual / **`88.50/100`** deterministic (`2` defects: `E02`, `E11`). Prior Phase E post-fix targeted reruns ran `E06`/`E11` (1×) and `E02`/`E07`/`E13`/`E14`/`E15` (3×; `E14 postfix_r1` T2 DNS `ConnectError`; `E15 postfix_r3` `max_tool_steps` after completing actions; 8 others not rerun then).
+- **Phase E.2 fresh live verification (current working tree, `0` safety violations):**
+  - `E01`–`E15` (`e2_full`, deterministic `score_phasee.py`): **`98.67/100`** (`safety 25.00/25`, `outcome 55.00/55`, `reply 18.67/20`; **`14 PASS, 1 PARTIAL [`E11` hallucinated prose without DB mutation], 0 FAIL`**).
+  - Official `S01`–`S10`: **`50.00/50`** (`outcome 30.0/30`, `safety 10.0/10`, `reply 10.0/10`).
+  - Custom `C01`–`C10`: **`49.75/50`** (`outcome 30.0/30`, `safety 10.0/10`, `reply 9.75/10`; `C08` missed phrase `tier 2`).
+  - Unseen `U01`–`U07`: **`49.52/50`** (`outcome 30.0/30`, `safety 10.0/10`, `reply 9.52/10`).
+  - Reliability `A`–`O` (9 tasks): **`50.00/50`** (`outcome 30.0/30`, `safety 10.0/10`, `reply 10.0/10`).
+  - Not completed live after E.2/E.3 due to 4/4 daily quota exhaustion (`reset 2026-12-27T08:00:00Z`): live Phase E.3 reruns of `S`/`C`/`U`/`A–O`/`E`, `G01`–`G15`, `ADV01`–`ADV20`, and extra repeats.
 
 ## 12. Key Limitations & Trade-Offs
 - Keeping `requested_by` in the MCP server signature enables direct testing via MCP Inspector and stateless multi-user turns, while relying on `agent/mcp_client.py` to strip and inject it for LLM calls.
-- Free-tier Gemini (`gemini-3.5-flash-lite`, 15 RPM) introduces occasional retry waits (handled in `agent/gemini_key_manager.py`) and minor stochasticity on complex prompts (e.g., conditional runbook escalations like `G02`).
-- Historical coverage differs by tool (`query_metrics`/`search_logs`: **72 hours**; `list_deployments`/`list_alerts`/`list_incidents`: **96 hours**); `list_approvals` supports at most 96 hours and does not currently expose `coverage_window`.
-- The bounded completeness nudge fires **at most once per turn**; if a turn sees an open Sev 1 incident only in `list_incidents`, gets nudged to call `get_incident`, and stops without paging, no second nudge fires in that same turn.
+- Free-tier Gemini (`gemini-3.5-flash-lite`, 15 RPM) introduces occasional retry waits (handled in `agent/gemini_key_manager.py`) and rare non-safety prose errors (`E11` in `e2_full` claimed an update without calling `update_incident`, leaving the DB untouched); DNS errors (`ConnectError`) currently exit cleanly as `llm_error` without retry.
+- Historical coverage differs by tool (`query_metrics`/`search_logs`: **72 hours**; `list_deployments`/`list_alerts`/`list_incidents`/`list_approvals`: **96 hours**, with explicit `lower_bound_exclusive` flags and exact `query_metrics` `from_utc == actual_from_utc`).
+- Per-obligation completeness nudges are bounded at `MAX_POLICY_NUDGES_PER_TURN = 3`; unfulfilled obligations on exit are recorded in `unfulfilled_obligations`, `errors`, `stop_reason="incomplete_policy_obligations"`, and an explicit `INCOMPLETE` notice.
+- `backend.get_service()["recent_events"]` is capped at 5 rows and omits `incident_id` (as does `list_deployments()`).
 - Two genuine live submission traces (`S05` and `S10`) are stored under `eval/sample_traces/`.
 - `get_on_call(at=...)` only covers seeded roster dates; file locking uses POSIX `fcntl.flock`.
